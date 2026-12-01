@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Focus Guard Connector",
+  "version": "0.0.1",
+  "description": "把当前活动标签页 URL 实时上报给 Focus Guard 本地主程序",
+  "permissions": ["tabs", "storage", "alarms"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Focus Guard"
+  },
+  "icons": {}
+}

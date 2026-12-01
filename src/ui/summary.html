@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
+      background: #111827; color: #f9fafb; padding: 24px; user-select: none;
+    }
+    h1 { font-size: 20px; margin: 0 0 2px; }
+    .sub { font-size: 12px; color: #9ca3af; margin-bottom: 18px; }
+    .stats { display: flex; gap: 12px; margin-bottom: 18px; }
+    .stat {
+      flex: 1; background: #1f2937; border-radius: 12px; padding: 14px; text-align: center;
+    }
+    .stat .num { font-size: 24px; font-weight: 700; }
+    .stat .lbl { font-size: 11px; color: #9ca3af; margin-top: 4px; }
+    .num.focus { color: #34d399; }
+    .num.distract { color: #fbbf24; }
+    .num.times { color: #f87171; }
+    .section { font-size: 13px; color: #d1d5db; margin: 14px 0 6px; }
+    .list { background: #1f2937; border-radius: 10px; padding: 10px 14px; max-height: 180px; overflow-y: auto; }
+    .item { font-size: 12px; padding: 5px 0; border-bottom: 1px solid #374151; display: flex; justify-content: space-between; }
+    .item:last-child { border-bottom: none; }
+    .item .s { color: #fbbf24; }
+    .item .t { color: #9ca3af; }
+    .empty { font-size: 12px; color: #6b7280; }
+    .reason { background: #1f2937; border-radius: 10px; padding: 10px 14px; font-size: 12px; color: #e5e7eb; }
+    button {
+      width: 100%; margin-top: 20px; padding: 12px; border-radius: 10px; border: none;
+      background: #f59e0b; color: #111; font-size: 14px; font-weight: 600; cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <h1>本次专注小结</h1>
+  <div class="sub" id="dur">—</div>
+
+  <div class="stats">
+    <div class="stat"><div class="num focus" id="focus">—</div><div class="lbl">专注时长</div></div>
+    <div class="stat"><div class="num distract" id="distract">—</div><div class="lbl">走神时长</div></div>
+    <div class="stat"><div class="num times" id="times">—</div><div class="lbl">走神次数</div></div>
+  </div>
+
+  <div class="section">走神站点分布</div>
+  <div class="list" id="sites"></div>
+
+  <div class="section">离开理由</div>
+  <div class="reason" id="reason">—</div>
+
+  <button id="btnOk">知道了</button>
+
+  <script>
+    const { ipcRenderer } = require('electron');
+    function fmt(ms) {
+      const s = Math.floor(ms / 1000);
+      const m = Math.floor(s / 60), ss = s % 60;
+      return m > 0 ? `${m} 分 ${ss} 秒` : `${ss} 秒`;
+    }
+    ipcRenderer.on('summary-data', (e, sum) => {
+      document.getElementById('dur').textContent =
+        `开始于 ${new Date(sum.startedAt).toLocaleTimeString('zh-CN')}`;
+      document.getElementById('focus').textContent = fmt(sum.focusMs);
+      document.getElementById('distract').textContent = fmt(sum.totalDistractMs);
+      document.getElementById('times').textContent = sum.distractCount;
+      document.getElementById('reason').textContent = sum.endReason || '（未填写）';
+
+      // 站点分布：按站点聚合时长
+      const agg = {};
+      for (const ep of sum.distractEpisodes) {
+        agg[ep.site || '未知'] = (agg[ep.site || '未知'] || 0) + ep.durationMs;
+      }
+      const sitesEl = document.getElementById('sites');
+      const keys = Object.keys(agg);
+      if (!keys.length) {
+        sitesEl.innerHTML = '<div class="empty">本次没有走神 🎉</div>';
+      } else {
+        keys.sort((a, b) => agg[b] - agg[a]);
+        sitesEl.innerHTML = keys.map(k =>
+          `<div class="item"><span class="s">${k}</span><span class="t">${fmt(agg[k])}</span></div>`
+        ).join('');
+      }
+    });
+    document.getElementById('btnOk').onclick = () => ipcRenderer.send('summary-close');
+  </script>
+</body>
+</html>

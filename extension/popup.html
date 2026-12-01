@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    body { font-family: system-ui, sans-serif; width: 220px; padding: 12px; margin: 0; }
+    h1 { font-size: 14px; margin: 0 0 8px; }
+    .row { font-size: 12px; margin: 4px 0; color: #333; }
+    .ok { color: #1a7f37; font-weight: 600; }
+    .bad { color: #c0392b; font-weight: 600; }
+    #url { word-break: break-all; color: #555; }
+  </style>
+</head>
+<body>
+  <h1>Focus Guard</h1>
+  <div class="row">主程序：<span id="conn" class="bad">检测中…</span></div>
+  <div class="row">当前标签页：</div>
+  <div class="row" id="url">—</div>
+  <script src="popup.js"></script>
+</body>
+</html>

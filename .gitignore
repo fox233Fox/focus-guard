@@ -1,0 +1,15 @@
+# dependencies / runtime
+node_modules/
+.npm-cache/
+.user-data/
+
+# runtime data
+data/
+
+# logs / misc
+*.log
+*.pid
+
+# OS
+Thumbs.db
+.DS_Store

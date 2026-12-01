@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
+      background: #111827; color: #f9fafb; padding: 22px; user-select: none;
+    }
+    h1 { font-size: 18px; margin: 0 0 4px; }
+    .sub { font-size: 12px; color: #9ca3af; margin-bottom: 14px; }
+    .label { font-size: 13px; color: #d1d5db; margin: 10px 0 6px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+    .chip {
+      padding: 7px 13px; border-radius: 16px; font-size: 13px; cursor: pointer;
+      background: #1f2937; border: 1px solid #374151; color: #e5e7eb;
+    }
+    .chip:hover { background: #374151; }
+    .chip.sel { background: #f59e0b; border-color: #f59e0b; color: #111; font-weight: 600; }
+    textarea {
+      width: 100%; height: 64px; margin-top: 6px; padding: 10px; resize: none;
+      border-radius: 10px; border: 1px solid #374151; background: #1f2937;
+      color: #f9fafb; font-family: inherit; font-size: 13px;
+    }
+    textarea:focus { outline: none; border-color: #f59e0b; }
+    .row { display: flex; gap: 10px; margin-top: 16px; }
+    button {
+      flex: 1; padding: 11px; border-radius: 10px; border: none; font-size: 14px;
+      font-weight: 600; cursor: pointer;
+    }
+    #btnEnd { background: #ef4444; color: #fff; }
+    #btnEnd:disabled { background: #4b5563; color: #9ca3af; cursor: not-allowed; }
+    #btnBack { background: #374151; color: #e5e7eb; }
+    #hint { font-size: 11px; color: #6b7280; margin-top: 8px; min-height: 14px; }
+  </style>
+</head>
+<body>
+  <h1>为什么现在不想专注了？</h1>
+  <div class="sub">记录下来，是为了让你更了解自己（本次专注会被结束）</div>
+
+  <div class="label">常见原因（可多选）</div>
+  <div class="chips" id="chips"></div>
+
+  <div class="label">补充说明（可选）</div>
+  <textarea id="note" placeholder="再多写一点，比如『这题卡住了想放松下』…"></textarea>
+
+  <div class="row">
+    <button id="btnBack">返回继续专注</button>
+    <button id="btnEnd" disabled>结束本次专注</button>
+  </div>
+  <div id="hint"></div>
+
+  <script>
+    const { ipcRenderer } = require('electron');
+    const PRESETS = ['太累了想休息', '任务卡住了/太难', '忍不住想看一眼', '收到消息想回', '无聊/提不起劲', '就放松一下没关系'];
+    const selected = new Set();
+    const chipsEl = document.getElementById('chips');
+    PRESETS.forEach(p => {
+      const c = document.createElement('div');
+      c.className = 'chip'; c.textContent = p;
+      c.onclick = () => {
+        if (selected.has(p)) { selected.delete(p); c.classList.remove('sel'); }
+        else { selected.add(p); c.classList.add('sel'); }
+        update();
+      };
+      chipsEl.appendChild(c);
+    });
+    function reasons() {
+      const note = document.getElementById('note').value.trim();
+      return [...selected].concat(note ? [note] : []).join('；');
+    }
+    function update() {
+      const r = reasons();
+      document.getElementById('btnEnd').disabled = !r;
+      document.getElementById('hint').textContent = r ? '' : '请至少选一个原因或写一句话';
+    }
+    document.getElementById('note').addEventListener('input', update);
+    document.getElementById('btnBack').onclick = () => ipcRenderer.send('reason-cancel');
+    document.getElementById('btnEnd').onclick = () => {
+      const r = reasons();
+      if (r) ipcRenderer.send('reason-submit', r);
+    };
+    update();
+  </script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "name": "focus-guard",
+  "version": "1.0.0",
+  "description": "Focus Guard - 专注监督/走神提醒桌面应用（Electron + Edge 扩展，白名单制）",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node test/engine.js"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}

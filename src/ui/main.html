@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
+      background: linear-gradient(170deg, #111827 0%, #0b0f1a 100%);
+      color: #f9fafb; padding: 24px; user-select: none; height: 100vh;
+      display: flex; flex-direction: column;
+    }
+    .top { display: flex; align-items: center; justify-content: space-between; }
+    h1 { font-size: 20px; margin: 0; letter-spacing: .5px; }
+    .sub { font-size: 12px; color: #6b7280; margin-top: 2px; }
+    #status {
+      margin: 22px 0; padding: 18px 20px; border-radius: 16px; text-align: center;
+      background: #1f2937; border: 1px solid #374151;
+    }
+    #status .label { font-size: 13px; color: #9ca3af; }
+    #status .value { font-size: 28px; font-weight: 800; margin-top: 6px; }
+    #status.focus .value { color: #34d399; }
+    #status.distract .value { color: #fbbf24; }
+    #status.idle .value { color: #9ca3af; }
+    #status .meta { font-size: 12px; color: #6b7280; margin-top: 6px; }
+    #mainBtn {
+      padding: 20px; border-radius: 18px; border: none; font-size: 22px; font-weight: 800;
+      cursor: pointer; width: 100%; transition: transform .1s, filter .2s;
+    }
+    #mainBtn:active { transform: scale(.97); }
+    #mainBtn.start { background: #16a34a; color: #fff; }
+    #mainBtn.start:hover { background: #15803d; }
+    #mainBtn.end { background: #ef4444; color: #fff; }
+    #mainBtn.end:hover { background: #dc2626; }
+    .row { display: flex; gap: 10px; margin-top: 18px; }
+    .row button {
+      flex: 1; padding: 12px; border-radius: 12px; border: none; font-size: 13px; font-weight: 600;
+      background: #374151; color: #e5e7eb; cursor: pointer;
+    }
+    .row button:hover { background: #4b5563; }
+    .foot { margin-top: auto; font-size: 11px; color: #4b5563; text-align: center; padding-top: 16px; }
+  </style>
+</head>
+<body>
+  <div class="top">
+    <div>
+      <h1>🎯 Focus Guard</h1>
+      <div class="sub">专注监督 · 走神提醒 · 白名单制</div>
+    </div>
+  </div>
+
+  <div id="status" class="idle">
+    <div class="label" id="statusLabel">当前状态</div>
+    <div class="value" id="statusValue">未开启</div>
+    <div class="meta" id="statusMeta">点击下方按钮开始一次专注</div>
+  </div>
+
+  <button id="mainBtn" class="start">开始专注</button>
+
+  <div class="row">
+    <button id="btnSettings">设置</button>
+    <button id="btnHistory">历史</button>
+    <button id="btnTray">最小化到托盘</button>
+    <button id="btnQuit">退出</button>
+  </div>
+
+  <div class="foot">关闭窗口即最小化到托盘，不会退出程序</div>
+
+  <script>
+    const { ipcRenderer } = require('electron');
+    let active = false;
+
+    function fmt(ms) {
+      const s = Math.floor((ms || 0) / 1000);
+      return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }
+
+    function render(st) {
+      active = st.active;
+      const status = document.getElementById('status');
+      const value = document.getElementById('statusValue');
+      const meta = document.getElementById('statusMeta');
+      const btn = document.getElementById('mainBtn');
+      if (!st.active) {
+        status.className = 'idle';
+        value.textContent = '未开启';
+        meta.textContent = '点击下方按钮开始一次专注';
+        btn.textContent = '开始专注';
+        btn.className = 'start';
+      } else if (st.isDistracting) {
+        status.className = 'distract';
+        value.textContent = '走神中 ' + fmt(st.distractMs);
+        meta.textContent = '分心站：' + (st.currentSite || '?');
+        btn.textContent = '结束专注';
+        btn.className = 'end';
+      } else {
+        status.className = 'focus';
+        value.textContent = '专注中';
+        meta.textContent = '专注 ' + fmt(st.focusMs) + ' · 走神累计 ' + fmt(st.distractTotalMs || 0);
+        btn.textContent = '结束专注';
+        btn.className = 'end';
+      }
+    }
+
+    ipcRenderer.on('main-status', (e, st) => render(st));
+
+    document.getElementById('mainBtn').onclick = () => {
+      if (!active) ipcRenderer.send('main-start');
+      else ipcRenderer.send('main-end');
+    };
+    document.getElementById('btnSettings').onclick = () => ipcRenderer.send('main-settings');
+    document.getElementById('btnHistory').onclick = () => ipcRenderer.send('main-history');
+    document.getElementById('btnTray').onclick = () => ipcRenderer.send('main-tray');
+    document.getElementById('btnQuit').onclick = () => ipcRenderer.send('main-quit');
+
+    // 初始请求一次状态
+    ipcRenderer.send('main-ready');
+  </script>
+</body>
+</html>

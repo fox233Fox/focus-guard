@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
+      background: #111827; color: #f9fafb; padding: 20px; user-select: none;
+    }
+    h1 { font-size: 19px; margin: 0 0 2px; }
+    .sub { font-size: 12px; color: #9ca3af; margin-bottom: 14px; }
+    .rec {
+      background: #1f2937; border-radius: 12px; padding: 12px 14px; margin-bottom: 10px;
+      border-left: 4px solid #374151;
+    }
+    .rec.worst { border-left-color: #f59e0b; }
+    .rec-top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #e5e7eb; }
+    .rec-top .when { color: #9ca3af; }
+    .rec-mid { display: flex; gap: 14px; margin: 8px 0; }
+    .m { text-align: center; }
+    .m .v { font-size: 17px; font-weight: 700; }
+    .m .l { font-size: 10px; color: #9ca3af; }
+    .v.focus { color: #34d399; } .v.distract { color: #fbbf24; } .v.times { color: #f87171; }
+    .rec-reason { font-size: 11px; color: #9ca3af; }
+    .empty { font-size: 13px; color: #6b7280; text-align: center; margin-top: 40px; }
+    button {
+      position: fixed; bottom: 16px; right: 16px; padding: 9px 18px; border-radius: 10px;
+      border: none; background: #374151; color: #e5e7eb; font-size: 13px; cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <h1>专注历史</h1>
+  <div class="sub">最近若干次专注会话（含走神时长与离开理由）</div>
+  <div id="list"></div>
+  <button id="btnClose">关闭</button>
+  <script>
+    const { ipcRenderer } = require('electron');
+    function fmtDur(ms) {
+      const s = Math.floor((ms || 0) / 1000);
+      return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }
+    function fmtTime(ts) {
+      const d = new Date(ts || 0);
+      return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+    }
+    ipcRenderer.on('history-data', (e, list) => {
+      const el = document.getElementById('list');
+      if (!list || !list.length) {
+        el.innerHTML = '<div class="empty">还没有记录。开始一次专注并结束后，这里会出现小结。</div>';
+        return;
+      }
+      el.innerHTML = '';
+      list.forEach((r) => {
+        const div = document.createElement('div');
+        div.className = 'rec' + ((r.total_distract_ms || 0) > 30000 ? ' worst' : '');
+        div.innerHTML =
+          '<div class="rec-top"><span>' + fmtTime(r.started_at) + ' ～ ' + fmtTime(r.ended_at) + '</span><span class="when">' + (r.end_reason || '—') + '</span></div>' +
+          '<div class="rec-mid">' +
+          '<div class="m"><div class="v focus">' + fmtDur(r.focus_ms) + '</div><div class="l">专注</div></div>' +
+          '<div class="m"><div class="v distract">' + fmtDur(r.total_distract_ms) + '</div><div class="l">走神</div></div>' +
+          '<div class="m"><div class="v times">' + (r.distract_count || 0) + '</div><div class="l">次数</div></div>' +
+          '<div class="m"><div class="v">' + fmtDur(r.duration_ms) + '</div><div class="l">总时长</div></div>' +
+          '</div>' +
+          '<div class="rec-reason">离开理由：' + (r.end_reason || '—') + '</div>';
+        el.appendChild(div);
+      });
+    });
+    document.getElementById('btnClose').onclick = () => ipcRenderer.send('history-close');
+  </script>
+</body>
+</html>

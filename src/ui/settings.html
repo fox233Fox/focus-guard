@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
+      background: #111827; color: #f9fafb; padding: 20px; user-select: none;
+    }
+    h1 { font-size: 20px; margin: 0 0 2px; }
+    .sub { font-size: 12px; color: #9ca3af; margin-bottom: 16px; }
+    .section { font-size: 13px; color: #d1d5db; margin: 18px 0 8px; border-bottom: 1px solid #374151; padding-bottom: 4px; }
+    .row { display: flex; align-items: center; justify-content: space-between; margin: 10px 0; }
+    .row label { font-size: 13px; color: #e5e7eb; }
+    .row .hint { font-size: 11px; color: #6b7280; }
+    input[type=number] {
+      width: 90px; padding: 7px; border-radius: 8px; border: 1px solid #374151;
+      background: #1f2937; color: #f9fafb; font-size: 13px; text-align: right;
+    }
+    input[type=text] { padding: 7px; border-radius: 8px; border: 1px solid #374151; background: #1f2937; color: #f9fafb; font-size: 13px; }
+    input[type=checkbox] { width: 18px; height: 18px; accent-color: #f59e0b; }
+    .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .tag { padding: 5px 10px; border-radius: 14px; background: #1f2937; border: 1px solid #374151; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
+    .tag button { background: none; border: none; color: #f87171; cursor: pointer; font-size: 14px; padding: 0; }
+    .tag button:hover { color: #ef4444; }
+    .addrow { display: flex; gap: 8px; margin-top: 8px; }
+    .addrow input { flex: 1; }
+    .addrow button { padding: 7px 14px; border-radius: 8px; border: none; background: #f59e0b; color: #111; font-weight: 600; cursor: pointer; }
+    .btns { display: flex; gap: 10px; margin-top: 22px; }
+    .btns button { flex: 1; padding: 12px; border-radius: 10px; border: none; font-size: 14px; font-weight: 600; cursor: pointer; }
+    #btnSave { background: #16a34a; color: #fff; }
+    #btnSave:hover { background: #15803d; }
+    #btnCancel { background: #374151; color: #e5e7eb; }
+    #msg { font-size: 12px; color: #fbbf24; margin-top: 8px; min-height: 16px; }
+    .unit { font-size: 11px; color: #6b7280; margin-left: 4px; }
+  </style>
+</head>
+<body>
+  <h1>Focus Guard 设置</h1>
+  <div class="sub">改完点「保存」，即时生效（无需重启程序）</div>
+
+  <div class="section">提醒</div>
+  <div class="row">
+    <div><label>提醒重复间隔</label><div class="hint">走神时每多久弹一次（越小越频繁）</div></div>
+    <div><input type="number" id="remindIntervalMs" min="1000" step="500"><span class="unit">ms</span></div>
+  </div>
+  <div class="row">
+    <div><label>提醒文案</label><div class="hint">走神时提醒卡上显示的文字</div></div>
+    <div><input type="text" id="remindText" style="width:150px"></div>
+  </div>
+
+  <div class="section">阻止触发</div>
+  <div class="row">
+    <div><label>连续提醒次数</label><div class="hint">到次数后开始阻止（10≈40秒）</div></div>
+    <div><input type="number" id="blockAfterReminds" min="1" step="1"><span class="unit">次</span></div>
+  </div>
+  <div class="row">
+    <div><label>走神累计时长</label><div class="hint">或到时长后开始阻止</div></div>
+    <div><input type="number" id="blockAfterMs" min="5000" step="5000"><span class="unit">ms</span></div>
+  </div>
+  <div class="row">
+    <div><label>锁屏强制冷静</label><div class="hint">升级到锁屏（默认关，避免误锁）</div></div>
+    <div><input type="checkbox" id="lockEnabled"></div>
+  </div>
+
+  <div class="section">分心站（命中即算走神，仅标注用途）</div>
+  <div class="tags" id="distractTags"></div>
+  <div class="addrow"><input type="text" id="distractAdd" placeholder="如 baidu.com"><button onclick="addDistract()">添加</button></div>
+
+  <div class="section">白名单（这些站算专注，其余浏览器网页全判走神）</div>
+  <div class="tags" id="targetTags"></div>
+  <div class="addrow"><input type="text" id="targetAdd" placeholder="如 docs.example.com"><button onclick="addTarget()">添加</button></div>
+
+  <div class="btns">
+    <button id="btnCancel">取消</button>
+    <button id="btnSave">保存</button>
+  </div>
+  <div id="msg"></div>
+
+  <script>
+    const { ipcRenderer } = require('electron');
+    let cfg = null;
+
+    function renderTags(containerId, list, removeFn) {
+      const el = document.getElementById(containerId);
+      el.innerHTML = '';
+      list.forEach((s) => {
+        const tag = document.createElement('span');
+        tag.className = 'tag';
+        const txt = document.createElement('span');
+        txt.textContent = s;
+        const btn = document.createElement('button');
+        btn.textContent = '×';
+        btn.onclick = () => removeFn(s);
+        tag.appendChild(txt); tag.appendChild(btn);
+        el.appendChild(tag);
+      });
+    }
+
+    function fill(c) {
+      cfg = c;
+      document.getElementById('remindIntervalMs').value = c.remindIntervalMs;
+      document.getElementById('blockAfterReminds').value = c.blockAfterReminds;
+      document.getElementById('blockAfterMs').value = c.blockAfterMs;
+      document.getElementById('lockEnabled').checked = !!c.lockEnabled;
+      renderTags('distractTags', c.distractSites || [], (s) => {
+        cfg.distractSites = cfg.distractSites.filter(x => x !== s); renderTags('distractTags', cfg.distractSites, arguments.callee.caller === arguments.callee ? arguments.callee : renderTags.bind(null,'distractTags',cfg.distractSites,arguments.callee));
+      });
+    }
+
+    // 简化：每次重绘时重建点击逻辑
+    function redraw() {
+      const dRem = (s) => { cfg.distractSites = cfg.distractSites.filter(x => x !== s); redraw(); };
+      const tRem = (s) => { cfg.targetSites = cfg.targetSites.filter(x => x !== s); redraw(); };
+      renderTags('distractTags', cfg.distractSites || [], dRem);
+      renderTags('targetTags', cfg.targetSites || [], tRem);
+    }
+
+    function addDistract() {
+      const v = document.getElementById('distractAdd').value.trim().toLowerCase();
+      if (v && !cfg.distractSites.includes(v)) { cfg.distractSites.push(v); document.getElementById('distractAdd').value = ''; redraw(); }
+    }
+    function addTarget() {
+      const v = document.getElementById('targetAdd').value.trim().toLowerCase();
+      if (v && !cfg.targetSites.includes(v)) { cfg.targetSites.push(v); document.getElementById('targetAdd').value = ''; redraw(); }
+    }
+
+    ipcRenderer.on('settings-data', (e, c) => {
+      // 深拷贝，避免直接改主进程对象
+      cfg = JSON.parse(JSON.stringify(c));
+      document.getElementById('remindIntervalMs').value = cfg.remindIntervalMs;
+      document.getElementById('remindText').value = cfg.remindText || '';
+      document.getElementById('blockAfterReminds').value = cfg.blockAfterReminds;
+      document.getElementById('blockAfterMs').value = cfg.blockAfterMs;
+      document.getElementById('lockEnabled').checked = !!cfg.lockEnabled;
+      redraw();
+    });
+
+    document.getElementById('btnSave').onclick = () => {
+      cfg.remindIntervalMs = Math.max(1000, parseInt(document.getElementById('remindIntervalMs').value) || 4000);
+      cfg.remindText = document.getElementById('remindText').value.trim() || '你走神了，请及时回到';
+      cfg.blockAfterReminds = Math.max(1, parseInt(document.getElementById('blockAfterReminds').value) || 10);
+      cfg.blockAfterMs = Math.max(5000, parseInt(document.getElementById('blockAfterMs').value) || 90000);
+      cfg.lockEnabled = document.getElementById('lockEnabled').checked;
+      ipcRenderer.send('settings-save', cfg);
+    };
+    document.getElementById('btnCancel').onclick = () => ipcRenderer.send('settings-close');
+
+    ipcRenderer.on('settings-saved', () => {
+      const m = document.getElementById('msg');
+      m.textContent = '已保存并生效 ✓';
+      setTimeout(() => ipcRenderer.send('settings-close'), 600);
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
+      background: transparent; overflow: hidden; user-select: none;
+    }
+    #card {
+      margin: 12px; padding: 18px 22px; border-radius: 18px;
+      background: linear-gradient(160deg, #1f2937 0%, #111827 100%);
+      color: #fff; box-shadow: 0 12px 40px rgba(0,0,0,.55);
+      border-left: 6px solid #f59e0b;
+    }
+    #card.level-high { border-left-color: #ef4444; background: linear-gradient(160deg, #3a1a1e 0%, #1a0f11 100%); }
+    #card.level-mid  { border-left-color: #f59e0b; }
+    #card.level-low  { border-left-color: #6b7280; }
+    h1 { font-size: 18px; margin: 0 0 6px; font-weight: 700; letter-spacing: .3px; }
+    .time {
+      font-size: 34px; font-weight: 800; color: #fbbf24; margin: 4px 0;
+      font-variant-numeric: tabular-nums; line-height: 1.1;
+    }
+    .level-high .time { color: #f87171; }
+    .meta { font-size: 12px; color: #9ca3af; display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+    .badge {
+      display: inline-block; padding: 2px 10px; border-radius: 10px;
+      background: rgba(245,158,11,.15); color: #fbbf24; font-size: 12px; font-weight: 600;
+    }
+    .level-high .badge { background: rgba(239,68,68,.15); color: #f87171; }
+    .btns { display: flex; gap: 8px; margin-top: 14px; }
+    .btns button {
+      flex: 1; padding: 9px; border-radius: 10px; border: none; font-size: 12px;
+      cursor: pointer; font-weight: 700; transition: transform .1s;
+    }
+    .btns button:active { transform: scale(.96); }
+    #btnWhitelist { background: #16a34a; color: #fff; }
+    #btnWhitelist:hover { background: #15803d; }
+  </style>
+</head>
+<body>
+  <div id="card" class="level-low">
+    <h1 id="title">⚠️ 你走神了，请及时回到</h1>
+    <div class="time" id="dtime">0:00</div>
+    <div class="meta">当前分心站：<b><span class="badge" id="site">—</span></b></div>
+    <div class="meta">已提醒 <b id="cnt">1</b> 次</div>
+    <div class="btns">
+      <button id="btnWhitelist">这是工作，放行此站</button>
+    </div>
+  </div>
+  <script>
+    const { ipcRenderer } = require('electron');
+    let audioCtx = null;
+    function tone(level) {
+      try {
+        if (!audioCtx) audioCtx = new AudioContext();
+        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.type = 'sine';
+        o.frequency.value = 440 + level * 120;        // 等级越高音调越高
+        g.gain.value = Math.min(0.05 + level * 0.06, 0.35); // 等级越高越响
+        o.connect(g); g.connect(audioCtx.destination);
+        o.start();
+        g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.35);
+        o.stop(audioCtx.currentTime + 0.36);
+      } catch (e) {}
+    }
+    function fmt(ms) {
+      const s = Math.floor(ms / 1000);
+      return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }
+    ipcRenderer.on('reminder-update', (e, d) => {
+      document.getElementById('dtime').textContent = fmt(d.distractMs);
+      document.getElementById('site').textContent = d.site || '—';
+      document.getElementById('cnt').textContent = d.level;
+      document.getElementById('title').textContent = d.text || '你走神了，请及时回到';
+      const card = document.getElementById('card');
+      card.className = d.level >= 4 ? 'level-high' : (d.level >= 2 ? 'level-mid' : 'level-low');
+      tone(d.level);
+    });
+    // 通知主进程「我已就绪可接收」
+    ipcRenderer.send('reminder-ready');
+    // 一键放行当前站点（加入白名单）
+    document.getElementById('btnWhitelist').onclick = () => {
+      ipcRenderer.send('reminder-whitelist');
+    };
+  </script>
+</body>
+</html>
