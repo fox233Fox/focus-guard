@@ -7,113 +7,254 @@
     body {
       margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
       background: linear-gradient(170deg, #111827 0%, #0b0f1a 100%);
-      color: #f9fafb; padding: 24px; user-select: none; height: 100vh;
+      color: #f9fafb; padding: 22px; user-select: none; height: 100vh;
       display: flex; flex-direction: column;
     }
-    .top { display: flex; align-items: center; justify-content: space-between; }
-    h1 { font-size: 20px; margin: 0; letter-spacing: .5px; }
+    h1 { font-size: 19px; margin: 0; letter-spacing: .5px; }
     .sub { font-size: 12px; color: #6b7280; margin-top: 2px; }
+
+    /* V4-5：扩展未连接时必须在主界面第一眼看到 */
+    #extWarn {
+      font-size: 11px; padding: 9px 12px; border-radius: 9px; margin-bottom: 10px;
+      background: rgba(239,68,68,.15); color: #fca5a5;
+      border: 1px solid rgba(239,68,68,.35); line-height: 1.55;
+    }
     #status {
-      margin: 22px 0; padding: 18px 20px; border-radius: 16px; text-align: center;
+      margin: 18px 0 12px; padding: 16px 18px; border-radius: 16px;
       background: #1f2937; border: 1px solid #374151;
     }
-    #status .label { font-size: 13px; color: #9ca3af; }
-    #status .value { font-size: 28px; font-weight: 800; margin-top: 6px; }
+    #status .label { font-size: 12px; color: #9ca3af; }
+    #status .value { font-size: 26px; font-weight: 800; margin-top: 4px; font-variant-numeric: tabular-nums; }
     #status.focus .value { color: #34d399; }
     #status.distract .value { color: #fbbf24; }
+    #status.rest .value { color: #6ee7b7; }
     #status.idle .value { color: #9ca3af; }
-    #status .meta { font-size: 12px; color: #6b7280; margin-top: 6px; }
+    #status.off .value { color: #6b7280; }
+    #status .meta { font-size: 12px; color: #6b7280; margin-top: 6px; line-height: 1.6; }
+
+    #bar { height: 6px; border-radius: 4px; background: #374151; overflow: hidden; margin-top: 9px; }
+    #barFill { height: 100%; width: 0; background: #34d399; transition: width .3s, background .3s; }
+
+    #intent {
+      font-size: 13px; padding: 10px 14px; border-radius: 11px; margin-bottom: 10px;
+      background: rgba(59,130,246,.12); color: #93c5fd;
+      border: 1px solid rgba(59,130,246,.25); line-height: 1.45;
+    }
+    #intent .lbl { font-size: 11px; color: #6b7280; display: block; margin-bottom: 3px; }
+
+    #credits {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 11px 16px; border-radius: 12px; background: #1f2937;
+      border: 1px solid #374151; margin-bottom: 14px;
+    }
+    #credits .t { font-size: 12px; color: #9ca3af; }
+    #credits .t small { display: block; font-size: 10px; color: #4b5563; margin-top: 2px; }
+    #credits .v { font-size: 20px; font-weight: 800; color: #fbbf24; font-variant-numeric: tabular-nums; }
+    #credits .v.zero { color: #4b5563; }
+
     #mainBtn {
-      padding: 20px; border-radius: 18px; border: none; font-size: 22px; font-weight: 800;
+      padding: 18px; border-radius: 16px; border: none; font-size: 19px; font-weight: 800;
       cursor: pointer; width: 100%; transition: transform .1s, filter .2s;
     }
     #mainBtn:active { transform: scale(.97); }
-    #mainBtn.start { background: #16a34a; color: #fff; }
-    #mainBtn.start:hover { background: #15803d; }
-    #mainBtn.end { background: #ef4444; color: #fff; }
-    #mainBtn.end:hover { background: #dc2626; }
-    .row { display: flex; gap: 10px; margin-top: 18px; }
+    #mainBtn.start { background: #2563eb; color: #fff; }
+    #mainBtn.settle { background: #16a34a; color: #fff; }
+    #mainBtn.settle:hover { background: #15803d; }
+    #mainBtn.warn { background: #7f1d1d; color: #fecaca; }
+    #mainBtn.rest { background: #065f46; color: #d1fae5; }
+
+    .row { display: flex; gap: 8px; margin-top: 10px; }
     .row button {
-      flex: 1; padding: 12px; border-radius: 12px; border: none; font-size: 13px; font-weight: 600;
-      background: #374151; color: #e5e7eb; cursor: pointer;
+      flex: 1; padding: 11px 4px; border-radius: 11px; border: none; font-size: 12px; font-weight: 600;
+      background: #374151; color: #e5e7eb; cursor: pointer; line-height: 1.3;
     }
-    .row button:hover { background: #4b5563; }
-    .foot { margin-top: auto; font-size: 11px; color: #4b5563; text-align: center; padding-top: 16px; }
+    .row button:hover:not(:disabled) { background: #4b5563; }
+    .row button:disabled { opacity: .38; cursor: not-allowed; }
+    .row .warn { background: #7f1d1d; color: #fecaca; }
+    .row .warn:hover:not(:disabled) { background: #991b1b; }
+    .foot { margin-top: auto; font-size: 11px; color: #4b5563; text-align: center; padding-top: 14px; line-height: 1.6; }
   </style>
 </head>
 <body>
-  <div class="top">
-    <div>
-      <h1>🎯 Focus Guard</h1>
-      <div class="sub">专注监督 · 走神提醒 · 白名单制</div>
-    </div>
+  <div>
+    <h1>🎯 Focus Guard</h1>
+    <div class="sub">常开监督 · 块 + 休息额度 · 进入摩擦</div>
   </div>
 
-  <div id="status" class="idle">
+<div id="extWarn" style="display:none">⚠ 扩展未连接</div>
+
+<div id="status" class="idle">
     <div class="label" id="statusLabel">当前状态</div>
-    <div class="value" id="statusValue">未开启</div>
-    <div class="meta" id="statusMeta">点击下方按钮开始一次专注</div>
+    <div class="value" id="statusValue">待声明块</div>
+    <div class="meta" id="statusMeta">点「开始一个块」，写一句这块要交付什么</div>
+    <div id="bar"><div id="barFill"></div></div>
   </div>
 
-  <button id="mainBtn" class="start">开始专注</button>
+  <div id="intent" style="display:none">
+    <span class="lbl">这一块你要做的</span>
+    <span id="intentText">—</span>
+  </div>
+
+  <div id="credits">
+    <span class="t">本块休息额度
+      <small id="creditsHint">专注满 25 分钟才有</small>
+    </span>
+    <span class="v zero" id="creditsVal">0 分钟</span>
+  </div>
+
+  <button id="mainBtn" class="start">开始一个块</button>
 
   <div class="row">
+    <button id="btnRest">开始休息</button>
+    <button id="btnSilence">静默 15 分</button>
     <button id="btnSettings">设置</button>
     <button id="btnHistory">历史</button>
+  </div>
+  <div class="row">
+    <button id="btnDayEnd" class="warn">收工（暂停监督）</button>
     <button id="btnTray">最小化到托盘</button>
-    <button id="btnQuit">退出</button>
+    <button id="btnQuit" class="warn">退出程序</button>
   </div>
 
-  <div class="foot">关闭窗口即最小化到托盘，不会退出程序</div>
+  <div class="foot">
+    不到最小时长结束需要冷却 + 抄写<br />
+    额度只在本块内有效，关块即释放
+  </div>
 
   <script>
     const { ipcRenderer } = require('electron');
-    let active = false;
+    let st = null;
 
     function fmt(ms) {
       const s = Math.floor((ms || 0) / 1000);
       return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
     }
+    function mins(ms) { return Math.floor((ms || 0) / 60000); }
 
-    function render(st) {
-      active = st.active;
+    function render(d) {
+      st = d;
+      // V4-5：扩展连接状态必须显眼，否则用户会以为程序在管事
+      const ew = document.getElementById('extWarn');
+      if (d.ext && d.ext.noTab) {
+        ew.style.display = 'block';
+        ew.textContent = d.ext.connected
+          ? `⚠ 扩展已断开（最后上报 ${Math.round((Date.now() - d.ext.lastReportAt) / 1000)} 秒前）：识别不到当前网页，监督暂时失效`
+          : '⚠ 扩展从未连上：识别不到当前网页。请在 edge://extensions 加载 extension 文件夹并点刷新';
+      } else {
+        ew.style.display = 'none';
+      }
       const status = document.getElementById('status');
       const value = document.getElementById('statusValue');
       const meta = document.getElementById('statusMeta');
       const btn = document.getElementById('mainBtn');
-      if (!st.active) {
-        status.className = 'idle';
-        value.textContent = '未开启';
-        meta.textContent = '点击下方按钮开始一次专注';
-        btn.textContent = '开始专注';
+      const intentBox = document.getElementById('intent');
+      const bar = document.getElementById('bar');
+      const fill = document.getElementById('barFill');
+
+      const creditLeft = d.creditLeftMs || 0;
+      const cv = document.getElementById('creditsVal');
+      cv.textContent = mins(creditLeft) + ' 分钟';
+      cv.className = 'v' + (creditLeft > 0 ? '' : ' zero');
+      document.getElementById('creditsHint').textContent = d.restStartMs
+        ? ('专注满 ' + mins(d.restStartMs) + ' 分钟才有')
+        : '专注满 25 分钟才有';
+
+      const b = d.block;
+      bar.style.display = b && !d.onBreak ? 'block' : 'none';
+
+      if (!d.supervising) {
+        status.className = 'off';
+        value.textContent = '已收工';
+        meta.textContent = '监督已关闭，当日数据已保存';
+        btn.textContent = '重新开始监督';
         btn.className = 'start';
-      } else if (st.isDistracting) {
+        btn.disabled = false;
+        intentBox.style.display = 'none';
+      } else if (b && b.state === 'rest') {
+        status.className = 'rest';
+        value.textContent = '休息中 ' + fmt(creditLeft);
+        meta.textContent = '额度按真实时间减少，期间完全不提醒';
+        btn.textContent = '提前结束休息';
+        btn.className = 'rest';
+        btn.disabled = false;
+        intentBox.style.display = b.intent ? 'block' : 'none';
+      } else if (b && b.isDistracting && creditLeft > 0) {
+        status.className = 'rest';
+        value.textContent = '额度休息中 ' + fmt(creditLeft);
+        meta.textContent = '正在用攒下的休息时间刷 ' + (b.currentSite || '?') + '，用完就开始提醒';
+        btn.textContent = '结束这一块（结算）';
+        btn.className = 'settle';
+        btn.disabled = false;
+        intentBox.style.display = b.intent ? 'block' : 'none';
+      } else if (b && b.isDistracting) {
         status.className = 'distract';
-        value.textContent = '走神中 ' + fmt(st.distractMs);
-        meta.textContent = '分心站：' + (st.currentSite || '?');
-        btn.textContent = '结束专注';
-        btn.className = 'end';
-      } else {
+        value.textContent = '走神中 ' + fmt(b.distractMs);
+        meta.textContent = '额度已用完 · 分心站：' + (b.currentSite || '?');
+        btn.textContent = '结束这一块（结算）';
+        btn.className = 'settle';
+        btn.disabled = false;
+        intentBox.style.display = 'block';
+      } else if (b) {
         status.className = 'focus';
-        value.textContent = '专注中';
-        meta.textContent = '专注 ' + fmt(st.focusMs) + ' · 走神累计 ' + fmt(st.distractTotalMs || 0);
-        btn.textContent = '结束专注';
-        btn.className = 'end';
+        value.textContent = '专注中 ' + fmt(b.focusMs);
+        const canEnd = b.canSettle;
+        meta.textContent = '走神累计 ' + fmt(b.distractMs)
+          + (canEnd ? ' · 可结束' : ' · 距最小还差 ' + fmt(b.remainToMinMs))
+          + ' · 上限 ' + mins(b.maxMs) + ' 分钟'
+          // V4-7：窗口内页面切换次数，接近阈值时给个提示
+          + (b.switchRecent > 0
+            ? ' · 近 ' + Math.round((b.switchWindowMs || 120000) / 1000) + 's 切换 '
+              + b.switchRecent + '/' + b.switchThreshold
+            : '');
+        btn.textContent = canEnd ? '结束这一块（结算）' : '结束这一块（未到最小）';
+        btn.className = canEnd ? 'settle' : 'warn';
+        btn.disabled = false;
+        intentBox.style.display = b.intent ? 'block' : 'none';
+        // 进度条：走到最小 → 绿；到最小后按目标走
+        const p = canEnd
+          ? Math.min(1, (b.focusMs - b.minMs) / Math.max(1, (b.maxMs - b.minMs)))
+          : (b.focusMs / Math.max(1, b.minMs));
+        fill.style.width = (p * 100).toFixed(1) + '%';
+        fill.style.background = canEnd ? '#34d399' : '#f59e0b';
+      } else {
+        status.className = 'idle';
+        value.textContent = '待声明块';
+        meta.textContent = '已开机 ' + fmt(Date.now() - d.dayStart)
+          + ' · 没声明块时只会逼你声明，不会把你切回任务、也不攒休息额度';
+        btn.textContent = '开始一个块';
+        btn.className = 'start';
+        btn.disabled = false;
+        intentBox.style.display = 'none';
       }
+
+      if (b && b.intent) document.getElementById('intentText').textContent = b.intent;
+
+      const canRest = d.supervising && b && b.state !== 'rest' && creditLeft > 0;
+      const br = document.getElementById('btnRest');
+      br.disabled = !canRest;
+      br.textContent = canRest ? ('开始休息 ' + mins(creditLeft) + ' 分') : '开始休息';
+      document.getElementById('btnSilence').disabled = !d.supervising || d.silenced;
+      document.getElementById('btnDayEnd').disabled = !d.supervising;
     }
 
-    ipcRenderer.on('main-status', (e, st) => render(st));
+    ipcRenderer.on('main-status', (e, d) => render(d));
 
     document.getElementById('mainBtn').onclick = () => {
-      if (!active) ipcRenderer.send('main-start');
-      else ipcRenderer.send('main-end');
+      if (!st) return;
+      if (!st.supervising) ipcRenderer.send('main-resume');
+      else if (st.block && st.block.state === 'rest') ipcRenderer.send('main-break-end');
+      else if (st.block) ipcRenderer.send('main-settle');
+      else ipcRenderer.send('main-start-block');
     };
+
+    document.getElementById('btnRest').onclick = () => ipcRenderer.send('main-break');
+    document.getElementById('btnSilence').onclick = () => ipcRenderer.send('main-silence');
     document.getElementById('btnSettings').onclick = () => ipcRenderer.send('main-settings');
     document.getElementById('btnHistory').onclick = () => ipcRenderer.send('main-history');
+    document.getElementById('btnDayEnd').onclick = () => ipcRenderer.send('main-dayend');
     document.getElementById('btnTray').onclick = () => ipcRenderer.send('main-tray');
     document.getElementById('btnQuit').onclick = () => ipcRenderer.send('main-quit');
 
-    // 初始请求一次状态
     ipcRenderer.send('main-ready');
   </script>
 </body>

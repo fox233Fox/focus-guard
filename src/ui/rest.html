@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
+      background: transparent; overflow: hidden; user-select: none; height: 100vh;
+      display: flex; align-items: center; justify-content: center; padding: 6px;
+    }
+    #card {
+      width: 100%; padding: 16px 18px; border-radius: 16px;
+      background: linear-gradient(160deg, #064e3b 0%, #022c22 100%);
+      color: #fff; box-shadow: 0 14px 44px rgba(0,0,0,.55);
+      border-left: 6px solid #34d399;
+    }
+    h1 { font-size: 16px; margin: 0 0 4px; font-weight: 700; color: #a7f3d0; }
+    .left {
+      font-size: 34px; font-weight: 800; color: #34d399;
+      font-variant-numeric: tabular-nums; line-height: 1.05; margin: 4px 0 6px;
+    }
+    .meta { font-size: 12px; color: #6ee7b7; opacity: .85; margin-bottom: 12px; line-height: 1.5; }
+    .btns { display: flex; gap: 8px; }
+    .btns button {
+      flex: 1; padding: 11px 6px; border-radius: 10px; border: none;
+      font-size: 12px; font-weight: 700; cursor: pointer; line-height: 1.3;
+    }
+    .btns button:active { transform: scale(.96); }
+    #btnWork { background: #2563eb; color: #fff; }
+    #btnRest { background: #065f46; color: #d1fae5; }
+    #btnRest:disabled { opacity: .35; cursor: not-allowed; }
+    .hint { font-size: 10px; color: #6b7280; margin-top: 9px; text-align: center; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div id="card">
+    <h1>你回到工作了 · 休息还剩</h1>
+    <div class="left" id="left">0:00</div>
+    <div class="meta" id="meta">继续工作就开一个新块，剩下的休息时间会释放掉，然后我会重新问你这一块要做什么。</div>
+    <div class="btns">
+      <button id="btnWork">继续工作（开新块）</button>
+      <button id="btnRest">继续休息</button>
+    </div>
+    <div class="hint" id="hint"></div>
+  </div>
+  <script>
+    const { ipcRenderer } = require('electron');
+    let leftMs = 0;
+
+    function fmt(ms) {
+      const s = Math.max(0, Math.ceil(ms / 1000));
+      return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }
+
+    function paint(d) {
+      leftMs = d.creditLeftMs || 0;
+      document.getElementById('left').textContent = fmt(leftMs);
+      const canRest = leftMs > 0;
+      document.getElementById('btnRest').disabled = !canRest;
+      document.getElementById('btnRest').textContent = canRest ? '继续休息' : '没有剩余额度';
+      document.getElementById('hint').textContent = canRest
+        ? '继续休息会让额度按真实时间继续减少'
+        : '额度已经用完，只能继续工作';
+      if (d.intent) {
+        document.getElementById('meta').textContent =
+          '上一块是「' + d.intent + '」。继续工作会开新块，剩余休息时间释放，然后重新问你任务。';
+      }
+    }
+
+    document.getElementById('btnWork').onclick = () => ipcRenderer.send('rest-work');
+    document.getElementById('btnRest').onclick = () => ipcRenderer.send('rest-continue');
+
+    ipcRenderer.on('rest-data', (e, d) => paint(d));
+    ipcRenderer.send('rest-ready');
+  </script>
+</body>
+</html>

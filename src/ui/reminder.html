@@ -18,6 +18,11 @@
     #card.level-mid  { border-left-color: #f59e0b; }
     #card.level-low  { border-left-color: #6b7280; }
     h1 { font-size: 18px; margin: 0 0 6px; font-weight: 700; letter-spacing: .3px; }
+    .intent {
+      font-size: 12px; padding: 7px 11px; border-radius: 9px; margin-bottom: 8px;
+      background: rgba(59,130,246,.14); color: #93c5fd; line-height: 1.4;
+    }
+    .intent .lbl { font-size: 10px; color: #6b7280; display: block; margin-bottom: 1px; }
     .time {
       font-size: 34px; font-weight: 800; color: #fbbf24; margin: 4px 0;
       font-variant-numeric: tabular-nums; line-height: 1.1;
@@ -41,6 +46,10 @@
 </head>
 <body>
   <div id="card" class="level-low">
+    <div class="intent" id="intentBox" style="display:none">
+      <span class="lbl">这一块你要做的</span>
+      <span id="intentText">—</span>
+    </div>
     <h1 id="title">⚠️ 你走神了，请及时回到</h1>
     <div class="time" id="dtime">0:00</div>
     <div class="meta">当前分心站：<b><span class="badge" id="site">—</span></b></div>
@@ -74,6 +83,14 @@
       document.getElementById('site').textContent = d.site || '—';
       document.getElementById('cnt').textContent = d.level;
       document.getElementById('title').textContent = d.text || '你走神了，请及时回到';
+      // V2-10：被拽回时先看到任务声明，而不是只看到指责
+      const ib = document.getElementById('intentBox');
+      if (d.intent) {
+        ib.style.display = 'block';
+        document.getElementById('intentText').textContent = d.intent;
+      } else {
+        ib.style.display = 'none';
+      }
       const card = document.getElementById('card');
       card.className = d.level >= 4 ? 'level-high' : (d.level >= 2 ? 'level-mid' : 'level-low');
       tone(d.level);

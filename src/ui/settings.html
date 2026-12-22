@@ -9,13 +9,14 @@
       background: #111827; color: #f9fafb; padding: 20px; user-select: none;
     }
     h1 { font-size: 20px; margin: 0 0 2px; }
-    .sub { font-size: 12px; color: #9ca3af; margin-bottom: 16px; }
-    .section { font-size: 13px; color: #d1d5db; margin: 18px 0 8px; border-bottom: 1px solid #374151; padding-bottom: 4px; }
-    .row { display: flex; align-items: center; justify-content: space-between; margin: 10px 0; }
+    .sub { font-size: 12px; color: #9ca3af; margin-bottom: 14px; }
+    .section { font-size: 13px; color: #d1d5db; margin: 20px 0 8px; border-bottom: 1px solid #374151; padding-bottom: 4px; }
+    .section .note { font-size: 11px; color: #6b7280; font-weight: 400; margin-left: 6px; }
+    .row { display: flex; align-items: center; justify-content: space-between; margin: 11px 0; gap: 12px; }
     .row label { font-size: 13px; color: #e5e7eb; }
-    .row .hint { font-size: 11px; color: #6b7280; }
+    .row .hint { font-size: 11px; color: #6b7280; margin-top: 2px; }
     input[type=number] {
-      width: 90px; padding: 7px; border-radius: 8px; border: 1px solid #374151;
+      width: 92px; padding: 7px; border-radius: 8px; border: 1px solid #374151;
       background: #1f2937; color: #f9fafb; font-size: 13px; text-align: right;
     }
     input[type=text] { padding: 7px; border-radius: 8px; border: 1px solid #374151; background: #1f2937; color: #f9fafb; font-size: 13px; }
@@ -32,45 +33,129 @@
     #btnSave { background: #16a34a; color: #fff; }
     #btnSave:hover { background: #15803d; }
     #btnCancel { background: #374151; color: #e5e7eb; }
-    #msg { font-size: 12px; color: #fbbf24; margin-top: 8px; min-height: 16px; }
+    #msg { font-size: 12px; color: #fbbf24; margin-top: 8px; min-height: 16px; line-height: 1.5; }
     .unit { font-size: 11px; color: #6b7280; margin-left: 4px; }
+    .preview { font-size: 11px; color: #6ee7b7; background: #0b1220; border-radius: 8px; padding: 8px 12px; margin-top: 8px; line-height: 1.7; }
   </style>
 </head>
 <body>
   <h1>Focus Guard 设置</h1>
-  <div class="sub">改完点「保存」，即时生效（无需重启程序）</div>
+  <div class="sub">改完点「保存」。会放松强度的改动需要等冷却 + 抄写确认</div>
 
-  <div class="section">提醒</div>
+  <div class="section">块<span class="note">一次专注单元</span></div>
   <div class="row">
-    <div><label>提醒重复间隔</label><div class="hint">走神时每多久弹一次（越小越频繁）</div></div>
+    <div><label>目标时长</label><div class="hint">到点给一次温和提示，可继续也可结算</div></div>
+    <div><input type="number" id="blockTargetMin" min="5" max="180" step="5"><span class="unit">分钟</span></div>
+  </div>
+  <div class="row">
+    <div><label>最小时长</label><div class="hint">不到不能结束，要作废得走摩擦（冷却+抄写）</div></div>
+    <div><input type="number" id="blockMinMin" min="5" max="120" step="5"><span class="unit">分钟</span></div>
+  </div>
+  <div class="row">
+    <div><label>最大时长</label><div class="hint">到点强制结算（防「低效坚持」）</div></div>
+    <div><input type="number" id="blockMaxMin" min="15" max="240" step="5"><span class="unit">分钟</span></div>
+  </div>
+
+  <div class="section">频繁切换页面<span class="note">只提醒 + 记录，不干预</span></div>
+  <div class="row">
+    <div><label>统计窗口</label><div class="hint">在这个时间范围内数切换次数</div></div>
+    <div><input type="number" id="switchWindowSec" min="30" max="600" step="10"><span class="unit">秒</span></div>
+  </div>
+  <div class="row">
+    <div><label>切换次数阈值</label><div class="hint">窗口内切这么多次就提醒（默认 8 次 ≈ 每 15 秒一次）</div></div>
+    <div><input type="number" id="switchThreshold" min="3" max="40" step="1"><span class="unit">次</span></div>
+  </div>
+  <div class="row">
+    <div><label>提醒冷却</label><div class="hint">提醒过之后多久内不再重复</div></div>
+    <div><input type="number" id="switchCooldownMin" min="1" max="60" step="1"><span class="unit">分钟</span></div>
+  </div>
+
+  <div class="section">休息额度<span class="note">块内有效，关块即释放，不继承</span></div>
+  <div class="row">
+    <div><label>开始积累的专注时长</label><div class="hint">不到这个时长，休息额度恒为 0</div></div>
+    <div><input type="number" id="restStartMin" min="5" max="120" step="5"><span class="unit">分钟</span></div>
+  </div>
+  <div class="row">
+    <div><label>单块额度上限</label><div class="hint">防止囤积成摸鱼</div></div>
+    <div><input type="number" id="creditsCapMin" min="5" max="120" step="5"><span class="unit">分钟</span></div>
+  </div>
+  <div class="row">
+    <div><label>疲劳超线性指数</label><div class="hint">休息 = 2 + 块长^指数 / 37，越大长块越吃休息</div></div>
+    <div><input type="number" id="fnExp" min="1" max="3" step="0.1"></div>
+  </div>
+  <div class="preview" id="fnPreview"></div>
+
+  <div class="section">常开与自启<span class="note">默认常开，消灭「忘了开」</span></div>
+  <div class="row">
+    <div><label>启动即监督</label><div class="hint">关掉后需要手动开始</div></div>
+    <div><input type="checkbox" id="superviseOnBoot"></div>
+  </div>
+  <div class="row">
+    <div><label>开机自启</label><div class="hint">写注册表 Run 项，可在任务管理器禁用</div></div>
+    <div><input type="checkbox" id="autostart"></div>
+  </div>
+  <div class="row">
+    <div><label>启动即开块</label><div class="hint">复用上次的任务，直接进入监督；关掉则只挂程序不开块</div></div>
+    <div><input type="checkbox" id="autoStartBlock"></div>
+  </div>
+
+  <div class="section">摩擦<span class="note">不是拦住你，是让你看见自己在做什么</span></div>
+  <div class="row">
+    <div><label>首次走神宽限</label><div class="hint">避免误点链接就弹窗</div></div>
+    <div><input type="number" id="urgeGraceSec" min="0" max="30" step="1"><span class="unit">秒</span></div>
+  </div>
+  <div class="row">
+    <div><label>静默时长</label><div class="hint">开会/共享屏幕用，需写理由进日志</div></div>
+    <div><input type="number" id="silenceMin" min="1" max="120" step="1"><span class="unit">分钟</span></div>
+  </div>
+  <div class="row">
+    <div><label>收工/退出冷却</label><div class="hint">必须等这么久才能确认</div></div>
+    <div><input type="number" id="endCooldownMin" min="0" max="30" step="1"><span class="unit">分钟</span></div>
+  </div>
+  <div class="row">
+    <div><label>改配置冷却</label><div class="hint">降低强度时需等待</div></div>
+    <div><input type="number" id="configCooldownSec" min="0" max="600" step="10"><span class="unit">秒</span></div>
+  </div>
+
+  <div class="section">离开检测<span class="note">PC 空闲不等于走神</span></div>
+  <div class="row">
+    <div><label>空闲多久算离开</label><div class="hint">键鼠无输入且不在分心站 → 暂停计时</div></div>
+    <div><input type="number" id="idleAwayMin" min="1" max="60" step="1"><span class="unit">分钟</span></div>
+  </div>
+  <div class="row">
+    <div><label>离开多久算中断</label><div class="hint">超过则当前块结算</div></div>
+    <div><input type="number" id="awayBreakMin" min="5" max="240" step="5"><span class="unit">分钟</span></div>
+  </div>
+
+  <div class="section">提醒与阻止</div>
+  <div class="row">
+    <div><label>提醒重复间隔</label><div class="hint">走神时每多久弹一次</div></div>
     <div><input type="number" id="remindIntervalMs" min="1000" step="500"><span class="unit">ms</span></div>
   </div>
   <div class="row">
-    <div><label>提醒文案</label><div class="hint">走神时提醒卡上显示的文字</div></div>
-    <div><input type="text" id="remindText" style="width:150px"></div>
+    <div><label>提醒文案</label><div class="hint">提醒卡主文字</div></div>
+    <div><input type="text" id="remindText" style="width:180px"></div>
   </div>
-
-  <div class="section">阻止触发</div>
   <div class="row">
-    <div><label>连续提醒次数</label><div class="hint">到次数后开始阻止（10≈40秒）</div></div>
+    <div><label>连续提醒次数</label><div class="hint">到次数后开始阻止</div></div>
     <div><input type="number" id="blockAfterReminds" min="1" step="1"><span class="unit">次</span></div>
   </div>
   <div class="row">
-    <div><label>走神累计时长</label><div class="hint">或到时长后开始阻止</div></div>
-    <div><input type="number" id="blockAfterMs" min="5000" step="5000"><span class="unit">ms</span></div>
+    <div><label>走神累计触发</label><div class="hint">或到时长后开始阻止</div></div>
+    <div><input type="number" id="blockAfterSec" min="5" step="5"><span class="unit">秒</span></div>
   </div>
   <div class="row">
-    <div><label>锁屏强制冷静</label><div class="hint">升级到锁屏（默认关，避免误锁）</div></div>
+    <div><label>锁屏强制冷静</label><div class="hint">阻止 stage2（默认关，避免误锁）</div></div>
     <div><input type="checkbox" id="lockEnabled"></div>
   </div>
 
-  <div class="section">分心站（命中即算走神，仅标注用途）</div>
+  <div class="section">分心站<span class="note">命中只用于标注，白名单制下其余网页也算走神</span></div>
   <div class="tags" id="distractTags"></div>
-  <div class="addrow"><input type="text" id="distractAdd" placeholder="如 baidu.com"><button onclick="addDistract()">添加</button></div>
+  <div class="addrow"><input type="text" id="distractAdd" placeholder="如 baidu.com"><button id="btnAddDistract">添加</button></div>
 
-  <div class="section">白名单（这些站算专注，其余浏览器网页全判走神）</div>
+  <div class="section">白名单<span class="note">这些站算专注，其余浏览器网页全判走神</span></div>
   <div class="tags" id="targetTags"></div>
-  <div class="addrow"><input type="text" id="targetAdd" placeholder="如 docs.example.com"><button onclick="addTarget()">添加</button></div>
+  <div class="addrow"><input type="text" id="targetAdd" placeholder="如 docs.example.com"><button id="btnAddTarget">添加</button></div>
 
   <div class="btns">
     <button id="btnCancel">取消</button>
@@ -81,6 +166,8 @@
   <script>
     const { ipcRenderer } = require('electron');
     let cfg = null;
+
+    const M = 60000;
 
     function renderTags(containerId, list, removeFn) {
       const el = document.getElementById(containerId);
@@ -98,60 +185,120 @@
       });
     }
 
-    function fill(c) {
-      cfg = c;
-      document.getElementById('remindIntervalMs').value = c.remindIntervalMs;
-      document.getElementById('blockAfterReminds').value = c.blockAfterReminds;
-      document.getElementById('blockAfterMs').value = c.blockAfterMs;
-      document.getElementById('lockEnabled').checked = !!c.lockEnabled;
-      renderTags('distractTags', c.distractSites || [], (s) => {
-        cfg.distractSites = cfg.distractSites.filter(x => x !== s); renderTags('distractTags', cfg.distractSites, arguments.callee.caller === arguments.callee ? arguments.callee : renderTags.bind(null,'distractTags',cfg.distractSites,arguments.callee));
+    function redraw() {
+      renderTags('distractTags', cfg.distractSites || [], (s) => {
+        cfg.distractSites = cfg.distractSites.filter((x) => x !== s); redraw();
+      });
+      renderTags('targetTags', cfg.targetSites || [], (s) => {
+        cfg.targetSites = cfg.targetSites.filter((x) => x !== s); redraw();
       });
     }
 
-    // 简化：每次重绘时重建点击逻辑
-    function redraw() {
-      const dRem = (s) => { cfg.distractSites = cfg.distractSites.filter(x => x !== s); redraw(); };
-      const tRem = (s) => { cfg.targetSites = cfg.targetSites.filter(x => x !== s); redraw(); };
-      renderTags('distractTags', cfg.distractSites || [], dRem);
-      renderTags('targetTags', cfg.targetSites || [], tRem);
+    function breakFor(t, exp) {
+      const raw = 2 + Math.pow(t, exp) / 37;
+      return Math.max(4, Math.min(25, raw));
     }
 
-    function addDistract() {
-      const v = document.getElementById('distractAdd').value.trim().toLowerCase();
-      if (v && !cfg.distractSites.includes(v)) { cfg.distractSites.push(v); document.getElementById('distractAdd').value = ''; redraw(); }
-    }
-    function addTarget() {
-      const v = document.getElementById('targetAdd').value.trim().toLowerCase();
-      if (v && !cfg.targetSites.includes(v)) { cfg.targetSites.push(v); document.getElementById('targetAdd').value = ''; redraw(); }
+    function updatePreview() {
+      const exp = parseFloat(document.getElementById('fnExp').value) || 1.5;
+      const parts = [25, 45, 60, 90].map((t) => t + '→' + Math.round(breakFor(t, exp)) + '分');
+      document.getElementById('fnPreview').textContent =
+        '休息额度预览（专注 <' + Math.round((parseFloat(document.getElementById('restStartMin').value) || 25)) + ' 分钟为 0）：'
+        + parts.join('　');
     }
 
-    ipcRenderer.on('settings-data', (e, c) => {
-      // 深拷贝，避免直接改主进程对象
+    function fill(c) {
       cfg = JSON.parse(JSON.stringify(c));
-      document.getElementById('remindIntervalMs').value = cfg.remindIntervalMs;
-      document.getElementById('remindText').value = cfg.remindText || '';
-      document.getElementById('blockAfterReminds').value = cfg.blockAfterReminds;
-      document.getElementById('blockAfterMs').value = cfg.blockAfterMs;
-      document.getElementById('lockEnabled').checked = !!cfg.lockEnabled;
+      document.getElementById('blockTargetMin').value = c.blockTargetMs / M;
+      document.getElementById('blockMinMin').value = c.blockMinMs / M;
+      document.getElementById('blockMaxMin').value = c.blockMaxMs / M;
+      document.getElementById('switchWindowSec').value = (c.switchWindowMs || 120000) / 1000;
+      document.getElementById('switchThreshold').value = c.switchThreshold || 8;
+      document.getElementById('switchCooldownMin').value = (c.switchCooldownMs || 180000) / M;
+      document.getElementById('restStartMin').value = (c.restStartMs || 25 * M) / M;
+      document.getElementById('creditsCapMin').value = c.creditsCapMs / M;
+      document.getElementById('fnExp').value = (c.breakFn && c.breakFn.exp) || 1.5;
+      document.getElementById('superviseOnBoot').checked = !!c.superviseOnBoot;
+      document.getElementById('autostart').checked = !!c.autostart;
+      document.getElementById('autoStartBlock').checked = !!c.autoStartBlock;
+      document.getElementById('urgeGraceSec').value = (c.urgeGraceMs || 0) / 1000;
+      document.getElementById('silenceMin').value = c.silenceMs / M;
+      document.getElementById('endCooldownMin').value = c.endCooldownMs / M;
+      document.getElementById('configCooldownSec').value = (c.configCooldownMs || 0) / 1000;
+      document.getElementById('idleAwayMin').value = c.idleAwayMs / M;
+      document.getElementById('awayBreakMin').value = c.awayBreakMs / M;
+      document.getElementById('remindIntervalMs').value = c.remindIntervalMs;
+      document.getElementById('remindText').value = c.remindText || '';
+      document.getElementById('blockAfterReminds').value = c.blockAfterReminds;
+      document.getElementById('blockAfterSec').value = c.blockAfterMs / 1000;
+      document.getElementById('lockEnabled').checked = !!c.lockEnabled;
       redraw();
-    });
+      updatePreview();
+    }
 
-    document.getElementById('btnSave').onclick = () => {
-      cfg.remindIntervalMs = Math.max(1000, parseInt(document.getElementById('remindIntervalMs').value) || 4000);
+    function collect() {
+      const n = (id, d) => {
+        const v = parseFloat(document.getElementById(id).value);
+        return Number.isFinite(v) ? v : d;
+      };
+      cfg.blockTargetMs = n('blockTargetMin', 45) * M;
+      cfg.blockMinMs = n('blockMinMin', 15) * M;
+      cfg.blockMaxMs = n('blockMaxMin', 90) * M;
+      cfg.switchWindowMs = n('switchWindowSec', 120) * 1000;
+      cfg.switchThreshold = n('switchThreshold', 8);
+      cfg.switchCooldownMs = n('switchCooldownMin', 3) * M;
+      cfg.restStartMs = n('restStartMin', 25) * M;
+      cfg.creditsCapMs = n('creditsCapMin', 25) * M;
+      cfg.breakFn = Object.assign({}, cfg.breakFn, { exp: n('fnExp', 1.5) });
+      cfg.superviseOnBoot = document.getElementById('superviseOnBoot').checked;
+      cfg.autostart = document.getElementById('autostart').checked;
+      cfg.autoStartBlock = document.getElementById('autoStartBlock').checked;
+      cfg.urgeGraceMs = n('urgeGraceSec', 2) * 1000;
+      cfg.silenceMs = n('silenceMin', 15) * M;
+      cfg.endCooldownMs = n('endCooldownMin', 3) * M;
+      cfg.configCooldownMs = n('configCooldownSec', 60) * 1000;
+      cfg.idleAwayMs = n('idleAwayMin', 5) * M;
+      cfg.awayBreakMs = n('awayBreakMin', 30) * M;
+      cfg.remindIntervalMs = n('remindIntervalMs', 4000);
       cfg.remindText = document.getElementById('remindText').value.trim() || '你走神了，请及时回到';
-      cfg.blockAfterReminds = Math.max(1, parseInt(document.getElementById('blockAfterReminds').value) || 10);
-      cfg.blockAfterMs = Math.max(5000, parseInt(document.getElementById('blockAfterMs').value) || 90000);
+      cfg.blockAfterReminds = n('blockAfterReminds', 3);
+      cfg.blockAfterMs = n('blockAfterSec', 8) * 1000;
       cfg.lockEnabled = document.getElementById('lockEnabled').checked;
-      ipcRenderer.send('settings-save', cfg);
-    };
-    document.getElementById('btnCancel').onclick = () => ipcRenderer.send('settings-close');
+      return cfg;
+    }
 
-    ipcRenderer.on('settings-saved', () => {
+    ipcRenderer.on('settings-data', (e, c) => fill(c));
+    ipcRenderer.on('settings-saved', (e, d) => {
       const m = document.getElementById('msg');
-      m.textContent = '已保存并生效 ✓';
-      setTimeout(() => ipcRenderer.send('settings-close'), 600);
+      if (d && d.pending) {
+        m.textContent = '这次改动会放松强度，已打开确认窗：等冷却结束并抄写一句话后才生效。';
+      } else {
+        m.textContent = '已保存并生效 ✓';
+        setTimeout(() => ipcRenderer.send('settings-close'), 700);
+      }
     });
+
+    document.getElementById('btnSave').onclick = () => ipcRenderer.send('settings-save', collect());
+    document.getElementById('btnCancel').onclick = () => ipcRenderer.send('settings-close');
+    document.getElementById('fnExp').oninput = updatePreview;
+    document.getElementById('restStartMin').oninput = updatePreview;
+
+    document.getElementById('btnAddDistract').onclick = () => {
+      const v = document.getElementById('distractAdd').value.trim().toLowerCase();
+      if (v && !cfg.distractSites.includes(v)) {
+        cfg.distractSites.push(v);
+        document.getElementById('distractAdd').value = '';
+        redraw();
+      }
+    };
+    document.getElementById('btnAddTarget').onclick = () => {
+      const v = document.getElementById('targetAdd').value.trim().toLowerCase();
+      if (v && !cfg.targetSites.includes(v)) {
+        cfg.targetSites.push(v);
+        document.getElementById('targetAdd').value = '';
+        redraw();
+      }
+    };
   </script>
 </body>
 </html>

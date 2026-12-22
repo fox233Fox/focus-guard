@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
+      background: transparent; overflow: hidden; user-select: none;
+      height: 100vh; padding: 6px;
+    }
+    #card {
+      padding: 14px 16px; border-radius: 16px; height: 100%;
+      background: linear-gradient(160deg, #1f2937 0%, #111827 100%);
+      color: #fff; box-shadow: 0 14px 44px rgba(0,0,0,.6);
+      border-left: 6px solid #f59e0b; display: flex; flex-direction: column;
+      transition: box-shadow .25s, border-color .25s;
+    }
+    #card.noBlock { border-left-color: #3b82f6; }
+    #card.pulse { box-shadow: 0 0 0 4px rgba(239,68,68,.75), 0 14px 44px rgba(0,0,0,.6); border-left-color: #ef4444; }
+    #card.pulse-hot { box-shadow: 0 0 0 7px rgba(239,68,68,.95), 0 14px 44px rgba(0,0,0,.6); border-left-color: #dc2626; }
+
+    h1 { font-size: 16px; margin: 0 0 3px; font-weight: 700; }
+    .meta { font-size: 12px; color: #9ca3af; margin-bottom: 8px; }
+    .meta b { color: #fbbf24; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+    .intent {
+      font-size: 12px; padding: 7px 10px; border-radius: 9px; margin-bottom: 8px;
+      background: rgba(59,130,246,.12); color: #93c5fd;
+      border: 1px solid rgba(59,130,246,.25); line-height: 1.4;
+    }
+    .intent .lbl { font-size: 10px; color: #6b7280; display: block; margin-bottom: 1px; }
+
+    label { font-size: 11px; color: #d1d5db; display: block; margin-bottom: 4px; }
+    input[type=text] {
+      width: 100%; padding: 9px 11px; border-radius: 9px;
+      border: 1px solid #374151; background: #111827; color: #f9fafb;
+      font-size: 13px; outline: none;
+    }
+    input[type=text]:focus { border-color: #f59e0b; }
+
+    .btns { display: flex; gap: 7px; margin-top: 10px; }
+    .btns button {
+      flex: 1; padding: 9px 4px; border-radius: 9px; border: none;
+      font-size: 12px; font-weight: 700; cursor: pointer; line-height: 1.25;
+      transition: transform .1s;
+    }
+    .btns button:active { transform: scale(.96); }
+    .btns button:disabled { opacity: .35; cursor: not-allowed; }
+    #btnBack { background: #16a34a; color: #fff; }
+    #btnBreak { background: #2563eb; color: #fff; }
+    #btnLook { background: #4b5563; color: #e5e7eb; }
+    #btnStart { background: #2563eb; color: #fff; }
+    #btnDayEnd { background: #7f1d1d; color: #fecaca; }
+    #btnWhitelist { background: #15803d; color: #dcfce7; }
+    #btnWhitelist:hover { background: #166534; }
+
+    .credits { font-size: 10px; color: #6b7280; margin-top: auto; padding-top: 8px; text-align: center; }
+    .credits b { color: #fbbf24; }
+    .hint { font-size: 10px; color: #6ee7b7; text-align: center; margin-top: 4px; min-height: 13px; }
+  </style>
+</head>
+<body>
+  <div id="card">
+    <h1 id="title">你想去哪里？</h1>
+    <div class="meta" id="meta">已走神 <b id="dtime">0:00</b> · 站点 <b id="site">—</b></div>
+
+    <div id="intentBox" class="intent" style="display:none">
+      <span class="lbl">这一块你要做的</span>
+      <span id="intentText">—</span>
+    </div>
+
+    <label id="inputLabel" for="note">为什么想去？</label>
+    <input type="text" id="note" placeholder="写一句，进冲动日志" autocomplete="off" />
+
+    <div class="btns" id="btnsBack">
+      <button id="btnBack">回去继续</button>
+      <button id="btnBreak">用额度休息</button>
+      <button id="btnDayEnd2">收工</button>
+    </div>
+    <div class="btns" id="btnsStart" style="display:none">
+      <button id="btnStart">开始这个块</button>
+      <button id="btnDayEnd">收工</button>
+    </div>
+    <div class="btns" id="btnsWl">
+      <button id="btnWhitelist">这是工作，放行此站</button>
+    </div>
+
+    <div class="credits">可用休息额度 <b id="credits">0</b> 分钟</div>
+    <div class="hint" id="hint"></div>
+  </div>
+
+  <script>
+    const { ipcRenderer } = require('electron');
+    let mode = null;          // 'block' | 'noBlock'，用于判断是否需要重置输入框
+    let creditsMin = 0;
+    let audioCtx = null;
+
+    function fmt(ms) {
+      const s = Math.floor((ms || 0) / 1000);
+      return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }
+
+    function tone(level) {
+      try {
+        if (!audioCtx) audioCtx = new AudioContext();
+        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.type = 'sine';
+        o.frequency.value = 520 + level * 140;
+        g.gain.value = Math.min(0.05 + level * 0.05, 0.3);
+        o.connect(g); g.connect(audioCtx.destination);
+        o.start();
+        g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.3);
+        o.stop(audioCtx.currentTime + 0.31);
+      } catch (e) {}
+    }
+
+    function paint(d) {
+      const nextMode = d.needIntent ? 'noBlock' : 'block';
+      const modeChanged = nextMode !== mode;
+      mode = nextMode;
+      creditsMin = Math.floor((d.creditsMs || 0) / 60000);
+
+      const card = document.getElementById('card');
+      card.className = d.needIntent ? 'noBlock' : '';
+
+      document.getElementById('dtime').textContent = fmt(d.distractMs || 0);
+      document.getElementById('site').textContent = d.site || '—';
+      document.getElementById('credits').textContent = creditsMin;
+
+      if (d.needIntent) {
+        document.getElementById('title').textContent = '先声明你要做什么';
+        document.getElementById('intentBox').style.display = 'none';
+        document.getElementById('inputLabel').textContent = '这一块要交付什么？（一句话）';
+        document.getElementById('note').placeholder = '比如：把决策文档写完';
+        document.getElementById('btnsBack').style.display = 'none';
+        document.getElementById('btnsStart').style.display = 'flex';
+        document.getElementById('btnsWl').style.display = 'none';
+      } else {
+        document.getElementById('title').textContent = '你想去哪里？';
+        document.getElementById('intentBox').style.display = 'block';
+        document.getElementById('intentText').textContent = d.intent || '（这一块没写声明）';
+        document.getElementById('inputLabel').textContent = '为什么想去？';
+        document.getElementById('note').placeholder = '写一句，进冲动日志';
+        document.getElementById('btnsBack').style.display = 'flex';
+        document.getElementById('btnsStart').style.display = 'none';
+        document.getElementById('btnsWl').style.display = 'flex';
+
+        // 有额度时打开分心网页会被静默吸收，根本不会弹这张卡（V3-2）。
+        // 所以这里几乎总是「没额度」状态：只留「回去继续」和「收工」。
+        const noCredit = creditsMin <= 0;
+        const bb = document.getElementById('btnBreak');
+        bb.style.display = noCredit ? 'none' : '';
+        bb.textContent = '用额度休息 ' + creditsMin + ' 分';
+      }
+
+      // 只在「第一次显示」或「模式切换」时重置输入框，
+      // 否则后续的升级刷新会把用户正在打的那句话擦掉。
+      if (modeChanged) {
+        document.getElementById('note').value = d.prefill || '';
+        setTimeout(() => { try { document.getElementById('note').focus(); } catch (e) {} }, 0);
+      }
+
+      // 升级脉冲：闪边框 + 提示音，等级越高越狠
+      if (d.pulse) {
+        const lv = d.level || 1;
+        card.classList.add(lv >= 3 ? 'pulse-hot' : 'pulse');
+        tone(lv);
+        setTimeout(() => { card.classList.remove('pulse', 'pulse-hot'); }, 900);
+      }
+    }
+
+    function noteValue() {
+      return (document.getElementById('note').value || '').trim();
+    }
+
+    function submitThen(channel) {
+      ipcRenderer.send('urge-submit', { note: noteValue(), mode });
+      ipcRenderer.send(channel);
+    }
+
+    document.getElementById('btnBack').onclick = () => submitThen('urge-back');
+    document.getElementById('btnBreak').onclick = () => submitThen('urge-break');
+    document.getElementById('btnDayEnd2').onclick = () => ipcRenderer.send('urge-dayend');
+    document.getElementById('btnStart').onclick = () => {
+      ipcRenderer.send('urge-start-block', { intent: noteValue() });
+    };
+    document.getElementById('btnDayEnd').onclick = () => {
+      // 放弃监督要走「写理由 + 冷却 + 抄写」那套，不能一键关
+      ipcRenderer.send('urge-dayend');
+    };
+    document.getElementById('btnWhitelist').onclick = () => {
+      // V4-4：只对本块生效，块结束自动失效；输入框里的那句话会记进块小结
+      ipcRenderer.send('urge-whitelist', { note: noteValue() });
+    };
+
+    // 回车只提交「为什么想去」这句话，绝不关闭卡片。
+    // 旧版把回车绑成了「回去继续」，结果人在摸鱼页按一下回车，提醒就自己没了。
+    document.getElementById('note').addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      if (mode === 'noBlock') {
+        // 声明块时回车 = 开始这个块，这是这里唯一有意义的动作
+        document.getElementById('btnStart').click();
+        return;
+      }
+      ipcRenderer.send('urge-submit', { note: noteValue(), mode });
+      document.getElementById('note').blur();
+      document.getElementById('hint').textContent = '已记下。只要你还停在这里，这张卡不会消失。';
+    });
+
+    // 不再监听 Esc：没有「按一下就关掉」的路径
+
+    ipcRenderer.on('urge-data', (e, d) => paint(d));
+    // V4-5：放行失败要把原因显示出来，不能静默
+    ipcRenderer.on('urge-result', (e, d) => {
+      const h = document.getElementById('hint');
+      h.textContent = d && d.msg ? d.msg : '';
+      h.style.color = (d && d.ok === false) ? '#fca5a5' : '#6ee7b7';
+    });
+    ipcRenderer.send('urge-ready');
+  </script>
+</body>
+</html>

@@ -1,12 +1,27 @@
 {
   "name": "focus-guard",
-  "version": "1.0.0",
-  "description": "Focus Guard - 专注监督/走神提醒桌面应用（Electron + Edge 扩展，白名单制）",
+  "version": "2.0.0",
+  "description": "Focus Guard —— 常开专注监督：块 + 休息额度 + 进入摩擦（Electron + Edge 扩展，白名单制）",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node test/engine.js"
+    "test": "node test/engine.js",
+    "test:smoke": "node test/smoke.js",
+    "test:all": "node test/engine.js && node test/smoke.js",
+    "sim": "node tools/sim.js",
+    "check:ui": "node tools/check-ui.js",
+    "check:ext": "node tools/check-ext.js",
+    "check:config": "node tools/check-config.js"
   },
+  "keywords": [
+    "focus",
+    "productivity",
+    "electron",
+    "windows",
+    "distraction",
+    "pomodoro",
+    "browser-extension"
+  ],
   "devDependencies": {
     "electron": "^33.0.0"
   },

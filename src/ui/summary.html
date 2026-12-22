@@ -6,45 +6,67 @@
     * { box-sizing: border-box; }
     body {
       margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
-      background: #111827; color: #f9fafb; padding: 24px; user-select: none;
+      background: #111827; color: #f9fafb; padding: 22px; user-select: none;
     }
-    h1 { font-size: 20px; margin: 0 0 2px; }
-    .sub { font-size: 12px; color: #9ca3af; margin-bottom: 18px; }
-    .stats { display: flex; gap: 12px; margin-bottom: 18px; }
-    .stat {
-      flex: 1; background: #1f2937; border-radius: 12px; padding: 14px; text-align: center;
+    h1 { font-size: 19px; margin: 0 0 2px; }
+    .sub { font-size: 12px; color: #9ca3af; margin-bottom: 16px; }
+    .intent {
+      font-size: 13px; padding: 10px 14px; border-radius: 11px; margin-bottom: 14px;
+      background: rgba(59,130,246,.12); color: #93c5fd; border: 1px solid rgba(59,130,246,.25);
+      line-height: 1.45;
     }
-    .stat .num { font-size: 24px; font-weight: 700; }
-    .stat .lbl { font-size: 11px; color: #9ca3af; margin-top: 4px; }
-    .num.focus { color: #34d399; }
-    .num.distract { color: #fbbf24; }
-    .num.times { color: #f87171; }
+    .intent .lbl { font-size: 11px; color: #6b7280; display: block; margin-bottom: 3px; }
+    .stats { display: flex; gap: 10px; margin-bottom: 14px; }
+    .stat { flex: 1; background: #1f2937; border-radius: 11px; padding: 12px 8px; text-align: center; }
+    .stat .num { font-size: 21px; font-weight: 800; font-variant-numeric: tabular-nums; }
+    .stat .lbl { font-size: 10px; color: #9ca3af; margin-top: 3px; }
+    .num.focus { color: #34d399; } .num.distract { color: #fbbf24; }
+    .num.earn { color: #6ee7b7; } .num.neutral { color: #93c5fd; }
+    .flag { font-size: 11px; padding: 3px 10px; border-radius: 8px; display: inline-block; margin-bottom: 10px; }
+    .flag.ok { background: rgba(52,211,153,.15); color: #6ee7b7; }
+    .flag.no { background: rgba(245,158,11,.15); color: #fbbf24; }
     .section { font-size: 13px; color: #d1d5db; margin: 14px 0 6px; }
-    .list { background: #1f2937; border-radius: 10px; padding: 10px 14px; max-height: 180px; overflow-y: auto; }
-    .item { font-size: 12px; padding: 5px 0; border-bottom: 1px solid #374151; display: flex; justify-content: space-between; }
+    .list { background: #1f2937; border-radius: 10px; padding: 8px 12px; max-height: 210px; overflow-y: auto; }
+    .item { font-size: 12px; padding: 7px 0; border-bottom: 1px solid #374151; }
     .item:last-child { border-bottom: none; }
+    .item .row1 { display: flex; justify-content: space-between; }
     .item .s { color: #fbbf24; }
-    .item .t { color: #9ca3af; }
-    .empty { font-size: 12px; color: #6b7280; }
+    .item .t { color: #9ca3af; font-variant-numeric: tabular-nums; }
+    .item .urge { color: #9ca3af; font-size: 11px; margin-top: 3px; }
+    .item .urge b { color: #e5e7eb; font-weight: 500; }
+    .empty { font-size: 12px; color: #6b7280; padding: 6px 0; }
     .reason { background: #1f2937; border-radius: 10px; padding: 10px 14px; font-size: 12px; color: #e5e7eb; }
     button {
-      width: 100%; margin-top: 20px; padding: 12px; border-radius: 10px; border: none;
-      background: #f59e0b; color: #111; font-size: 14px; font-weight: 600; cursor: pointer;
+      width: 100%; margin-top: 18px; padding: 12px; border-radius: 10px; border: none;
+      background: #f59e0b; color: #111; font-size: 14px; font-weight: 700; cursor: pointer;
     }
   </style>
 </head>
 <body>
-  <h1>本次专注小结</h1>
+  <h1 id="title">块结算</h1>
   <div class="sub" id="dur">—</div>
+
+  <div id="intentBox" class="intent" style="display:none">
+    <span class="lbl">这一块你要做的</span>
+    <span id="intentText">—</span>
+  </div>
+
+  <div id="flag" class="flag ok">—</div>
 
   <div class="stats">
     <div class="stat"><div class="num focus" id="focus">—</div><div class="lbl">专注时长</div></div>
     <div class="stat"><div class="num distract" id="distract">—</div><div class="lbl">走神时长</div></div>
-    <div class="stat"><div class="num times" id="times">—</div><div class="lbl">走神次数</div></div>
+    <div class="stat"><div class="num earn" id="earn">—</div><div class="lbl" id="earnLbl">赚到休息</div></div>
   </div>
 
-  <div class="section">走神站点分布</div>
-  <div class="list" id="sites"></div>
+  <div class="section" id="epTitle">冲动日志</div>
+  <div class="list" id="eps"></div>
+
+  <div class="section" id="wlTitle" style="display:none">本块临时放行</div>
+  <div class="list" id="wls" style="display:none"></div>
+
+  <div class="section" id="thTitle" style="display:none">频繁切换页面</div>
+  <div class="list" id="ths" style="display:none"></div>
 
   <div class="section">离开理由</div>
   <div class="reason" id="reason">—</div>
@@ -53,35 +75,151 @@
 
   <script>
     const { ipcRenderer } = require('electron');
-    function fmt(ms) {
-      const s = Math.floor(ms / 1000);
-      const m = Math.floor(s / 60), ss = s % 60;
-      return m > 0 ? `${m} 分 ${ss} 秒` : `${ss} 秒`;
-    }
-    ipcRenderer.on('summary-data', (e, sum) => {
-      document.getElementById('dur').textContent =
-        `开始于 ${new Date(sum.startedAt).toLocaleTimeString('zh-CN')}`;
-      document.getElementById('focus').textContent = fmt(sum.focusMs);
-      document.getElementById('distract').textContent = fmt(sum.totalDistractMs);
-      document.getElementById('times').textContent = sum.distractCount;
-      document.getElementById('reason').textContent = sum.endReason || '（未填写）';
 
-      // 站点分布：按站点聚合时长
-      const agg = {};
-      for (const ep of sum.distractEpisodes) {
-        agg[ep.site || '未知'] = (agg[ep.site || '未知'] || 0) + ep.durationMs;
+    function fmt(ms) {
+      const s = Math.floor((ms || 0) / 1000);
+      const m = Math.floor(s / 60), ss = s % 60;
+      return m > 0 ? `${m}分${String(ss).padStart(2, '0')}s` : `${ss}s`;
+    }
+    function fmtMin(ms) { return Math.round((ms || 0) / 60000) + '分'; }
+    function hhmm(ts) {
+      return new Date(ts || 0).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    }
+
+    function renderEpisodes(episodes) {
+      const el = document.getElementById('eps');
+      if (!episodes || !episodes.length) {
+        el.innerHTML = '<div class="empty">没有走神 🎉</div>';
+        return;
       }
-      const sitesEl = document.getElementById('sites');
-      const keys = Object.keys(agg);
-      if (!keys.length) {
-        sitesEl.innerHTML = '<div class="empty">本次没有走神 🎉</div>';
+      el.innerHTML = '';
+      // 按时间正序：冲动日志按发生顺序读才有意义
+      const sorted = episodes.slice().sort((a, b) => (a.startAt || a.start_at || 0) - (b.startAt || b.start_at || 0));
+      for (const ep of sorted) {
+        const site = ep.site || '未知';
+        const dur = ep.durationMs || ep.duration_ms || 0;
+        const at = ep.startAt || ep.start_at;
+        const urge = ep.urge || '';
+        const div = document.createElement('div');
+        div.className = 'item';
+        div.innerHTML =
+          '<div class="row1"><span class="s">' + site + '</span>' +
+          '<span class="t">' + hhmm(at) + ' · ' + fmt(dur) + '</span></div>' +
+          (urge
+            ? '<div class="urge">为什么想去：<b>' + escapeHtml(urge) + '</b></div>'
+            : '<div class="urge">（没写为什么想去）</div>');
+        el.appendChild(div);
+      }
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+      }[c]));
+    }
+
+    /** V4-4：本块临时放行的站点（块结束即失效，这里只是复盘用） */
+    function renderTempAllow(log) {
+      const title = document.getElementById('wlTitle');
+      const el = document.getElementById('wls');
+      if (!log || !log.length) {
+        title.style.display = 'none';
+        el.style.display = 'none';
+        el.innerHTML = '';
+        return;
+      }
+      title.style.display = 'block';
+      el.style.display = 'block';
+      el.innerHTML = '';
+      for (const it of log) {
+        const div = document.createElement('div');
+        div.className = 'item';
+        div.innerHTML =
+          '<div class="row1"><span class="s">' + escapeHtml(it.site) + '</span>' +
+          '<span class="t">' + hhmm(it.at) + '</span></div>' +
+          (it.note
+            ? '<div class="urge">理由：<b>' + escapeHtml(it.note) + '</b></div>'
+            : '<div class="urge">（没写理由）</div>');
+        el.appendChild(div);
+      }
+    }
+
+    /** V4-7：本块的「频繁切换页面」抖动段 */
+    function renderThrash(list) {
+      const title = document.getElementById('thTitle');
+      const el = document.getElementById('ths');
+      if (!list || !list.length) {
+        title.style.display = 'none';
+        el.style.display = 'none';
+        el.innerHTML = '';
+        return;
+      }
+      title.style.display = 'block';
+      el.style.display = 'block';
+      el.innerHTML = '';
+      for (const t of list) {
+        const sites = (t.sites || []).slice(0, 3)
+          .map((s) => escapeHtml(s.site) + ' ×' + s.n).join('　');
+        const div = document.createElement('div');
+        div.className = 'item';
+        div.innerHTML =
+          '<div class="row1"><span class="s">' +
+          Math.round(t.windowMs / 1000) + ' 秒内切了 ' + t.count + ' 次</span>' +
+          '<span class="t">' + hhmm(t.at) + '</span></div>' +
+          '<div class="urge">平均每 ' + Math.round(t.avgDwellMs / 1000) + ' 秒切一次：' + sites + '</div>';
+        el.appendChild(div);
+      }
+    }
+
+    ipcRenderer.on('summary-title', (e, t) => {
+      if (t) document.getElementById('title').textContent = t;
+    });
+
+    ipcRenderer.on('summary-data', (e, sum) => {
+      const isDay = Array.isArray(sum.blocks);
+
+      document.getElementById('dur').textContent =
+        hhmm(sum.startedAt) + ' ～ ' + hhmm(sum.endedAt || Date.now())
+        + ' · 共 ' + fmt(sum.durationMs);
+
+      if (isDay) {
+        document.getElementById('intentBox').style.display = 'none';
+        document.getElementById('flag').style.display = 'none';
+        document.getElementById('earnLbl').textContent = '赚/花';
+        document.getElementById('earn').textContent =
+          fmtMin(sum.creditTotalMs || 0) + '/' + fmtMin(sum.creditUsedMs || 0);
+        document.getElementById('focus').textContent = fmt(sum.focusMs);
+        document.getElementById('distract').textContent = fmt(sum.distractMs);
+        document.getElementById('epTitle').textContent =
+          '冲动日志（' + sum.episodes.length + ' 条，块 ' + sum.blockCount + ' 个）';
+        renderEpisodes(sum.episodes);
+        renderTempAllow([]);
+        renderThrash([]);
+        document.getElementById('reason').textContent = sum.endReason || '（未填写）';
       } else {
-        keys.sort((a, b) => agg[b] - agg[a]);
-        sitesEl.innerHTML = keys.map(k =>
-          `<div class="item"><span class="s">${k}</span><span class="t">${fmt(agg[k])}</span></div>`
-        ).join('');
+        document.getElementById('intentBox').style.display = sum.intent ? 'block' : 'none';
+        document.getElementById('intentText').textContent = sum.intent || '';
+        const flag = document.getElementById('flag');
+        flag.style.display = 'inline-block';
+        const discarded = sum.reason === 'discarded';
+        flag.className = 'flag ' + (sum.minOk ? 'ok' : 'no');
+        flag.textContent = discarded
+          ? '作废块 · 未到最小时长就结束了'
+          : (sum.minOk ? '有效块 · 专注 ' + fmt(sum.focusMs) : '不足最小时长，不算有效块');
+        document.getElementById('focus').textContent = fmt(sum.focusMs);
+        document.getElementById('distract').textContent = fmt(sum.distractMs);
+        document.getElementById('earnLbl').textContent = '额度（已用 ' + fmtMin(sum.creditUsedMs || 0) + '）';
+        document.getElementById('earn').textContent = fmtMin(sum.creditTotalMs || 0);
+        document.getElementById('epTitle').textContent =
+          '冲动日志（' + (sum.episodes || []).length + ' 条）';
+        renderEpisodes(sum.episodes);
+        renderTempAllow(sum.tempAllowLog || []);
+        renderThrash(sum.thrashEpisodes || []);
+        document.getElementById('reason').textContent =
+          sum.awayMs ? '离开电脑 ' + fmt(sum.awayMs) : '—';
       }
     });
+
     document.getElementById('btnOk').onclick = () => ipcRenderer.send('summary-close');
   </script>
 </body>

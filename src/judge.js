@@ -44,9 +44,9 @@ function isInternalOrNewTab(url) {
  * @param {{process:string, title:string}} foreground 前台窗口信息（process 小写、不含 .exe）
  * @param {{url:string, title:string}|null} tab 当前活动标签页（浏览器才有）
  * @param {{distractSites?:string[], targetSites?:string[]}} [cfg] 可选配置
- * @returns {{state:'focus'|'distract', site:string, detail:string}}
+ * @returns {{state:'focus'|'distract'|'unknown', site:string, detail:string, reason?:string}}
  */
-function judge(foreground, tab, cfg) {
+function _judgeCore(foreground, tab, cfg) {
   const distractSites = (cfg && cfg.distractSites) ? cfg.distractSites : DEFAULT_DISTRACT_SITES;
   const targetSites = (cfg && cfg.targetSites) ? cfg.targetSites : DEFAULT_TARGET_SITES;
 
@@ -60,9 +60,18 @@ function judge(foreground, tab, cfg) {
   // ===== 浏览器：白名单制，默认拒绝 =====
   const url = (tab && tab.url ? tab.url : '').toLowerCase();
 
-  // 无 URL / 非网页协议：区分「内部页(放行)」和「真不知(走神)」
+  // 拿不到标签页 → 第三态 unknown（V4-5）
+  //
+  // 旧实现在这里是 fail-closed：判成走神。设计意图是「宁可误报也不放过」，
+  // 但实测代价极大 —— 扩展一旦没连上，**每一个网页都被判成走神**，
+  // 用户会被无差别收走浏览器、点「放行此站」还会因为没有域名而失效。
+  // 现在改成 unknown：不算走神、不算专注、不升级，由上层显式提示「扩展未连接」。
+  // 理由：看不见的时候惩罚用户，比看不见的时候明确告诉他，糟糕得多。
   if (!url) {
-    return { state: 'distract', site: '(未知)', detail: `前台 ${proc}，无标签页信息 → 默认走神(fail-closed)` };
+    return {
+      state: 'unknown', site: '(未知)', reason: 'noTab',
+      detail: `前台 ${proc}，扩展未上报标签页 → 无法判定（需检查扩展是否已加载）`,
+    };
   }
   if (!/^https?:/.test(url)) {
     // edge:// / about: 等内部页 → 放行（不是真分心）
@@ -87,4 +96,33 @@ function judge(foreground, tab, cfg) {
   return { state: 'distract', site: siteLabel, detail: `前台 ${proc} → 走神 ${siteLabel}` };
 }
 
-module.exports = { judge, BROWSER_PROCESSES, DEFAULT_DISTRACT_SITES, DEFAULT_TARGET_SITES };
+/**
+ * 判定当前是否走神（对外入口）。附带 away=false，由 applyIdle 覆盖。
+ */
+function judge(foreground, tab, cfg) {
+  const j = _judgeCore(foreground, tab, cfg);
+  j.away = false;
+  // V4-7：把 URL 一起带出去，供「频繁切页面」检测使用。
+  // 非浏览器或没有标签页时为空串。
+  j.url = (tab && tab.url) ? String(tab.url) : '';
+  return j;
+}
+
+/**
+ * 叠加「离开 PC」判定（v2 V2-18）。
+ * 规则：键鼠空闲够久 **且** 前台不是分心站 → 视为离开（可能在别处干活）。
+ * 若前台就是分心站，空闲再久也算走神——人在看视频，不是离开。
+ * @param {{state:string, site?:string}} j judge() 的结果
+ * @param {number} idleMs 全局键鼠空闲毫秒数
+ * @param {object} [cfg] 需要 idleAwayMs
+ */
+function applyIdle(j, idleMs, cfg) {
+  const threshold = (cfg && cfg.idleAwayMs) || 5 * 60000;
+  const away = (Number(idleMs) || 0) >= threshold && j.state !== 'distract';
+  return Object.assign({}, j, { away });
+}
+
+module.exports = {
+  judge, applyIdle,
+  BROWSER_PROCESSES, DEFAULT_DISTRACT_SITES, DEFAULT_TARGET_SITES,
+};

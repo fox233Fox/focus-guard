@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
+      background: #111827; color: #f9fafb; padding: 22px; user-select: none;
+    }
+    h1 { font-size: 18px; margin: 0 0 6px; }
+    .desc { font-size: 12px; color: #9ca3af; margin-bottom: 16px; line-height: 1.6; }
+    .changes { margin: 0 0 16px; padding: 0; list-style: none; }
+    .changes li {
+      font-size: 12px; padding: 8px 12px; margin-bottom: 6px; border-radius: 9px;
+      background: #1f2937; border-left: 3px solid #4b5563; line-height: 1.5;
+    }
+    .changes li.weaken { border-left-color: #ef4444; background: #2a1518; }
+    .changes li strong { color: #f87171; }
+    .cd {
+      font-size: 30px; font-weight: 800; color: #fbbf24; text-align: center;
+      font-variant-numeric: tabular-nums; margin: 14px 0 4px;
+    }
+    .cdLabel { font-size: 11px; color: #6b7280; text-align: center; margin-bottom: 16px; }
+    .phrase {
+      font-size: 13px; padding: 10px 14px; border-radius: 10px; text-align: center;
+      background: #1f2937; color: #fbbf24; font-weight: 700; letter-spacing: .5px;
+      margin-bottom: 10px;
+    }
+    input[type=text] {
+      width: 100%; padding: 11px 14px; border-radius: 10px;
+      border: 1px solid #374151; background: #0b1220; color: #f9fafb;
+      font-size: 14px; outline: none; text-align: center;
+    }
+    input[type=text]:focus { border-color: #f59e0b; }
+    input[type=text]:disabled { opacity: .4; }
+    .btns { display: flex; gap: 10px; margin-top: 16px; }
+    .btns button { flex: 1; padding: 12px; border-radius: 10px; border: none; font-size: 14px; font-weight: 700; cursor: pointer; }
+    #btnCancel { background: #374151; color: #e5e7eb; }
+    #btnCancel:hover { background: #4b5563; }
+    #btnOk { background: #ef4444; color: #fff; }
+    #btnOk:hover:not(:disabled) { background: #dc2626; }
+    #btnOk:disabled { opacity: .35; cursor: not-allowed; }
+    #msg { font-size: 12px; color: #f87171; margin-top: 10px; min-height: 16px; text-align: center; }
+  </style>
+</head>
+<body>
+  <h1 id="title">确认放弃本次专注？</h1>
+  <div class="desc" id="desc">这一步是让你在冲动时刻看见自己在做什么。</div>
+  <ul class="changes" id="changes"></ul>
+
+  <div class="cd" id="cd">--</div>
+  <div class="cdLabel" id="cdLabel">冷静时间，结束后才能继续</div>
+
+    <div class="phrase" id="phrase"></div>
+    <input type="text" id="input" placeholder="照着上面抄一遍" autocomplete="off" disabled />
+
+    <div id="reasonBox" style="display:none; margin-top:14px; text-align:left">
+      <label for="reason" style="font-size:12px; color:#d1d5db; display:block; margin-bottom:6px">
+        为什么现在收工？（可留空，会记进当日小结）
+      </label>
+      <input type="text" id="reason" placeholder="比如：今天任务做完了 / 要去开会" autocomplete="off" style="text-align:left" />
+    </div>
+
+    <div class="btns">
+    <button id="btnCancel">算了，继续专注</button>
+    <button id="btnOk" disabled>确认</button>
+  </div>
+  <div id="msg"></div>
+
+  <script>
+    const { ipcRenderer } = require('electron');
+    let expectPhrase = '';
+
+    function fmtCd(ms) {
+      const s = Math.max(0, Math.ceil(ms / 1000));
+      return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }
+
+    function paint(d) {
+      expectPhrase = d.phrase || '';
+      document.getElementById('title').textContent = d.title || '确认';
+      document.getElementById('desc').textContent = d.desc || '';
+      document.getElementById('phrase').textContent = expectPhrase;
+      document.getElementById('reasonBox').style.display = d.askReason ? 'block' : 'none';
+
+      const ul = document.getElementById('changes');
+      ul.innerHTML = '';
+      for (const c of (d.changes || [])) {
+        const li = document.createElement('li');
+        if (c.weakening) li.className = 'weaken';
+        li.innerHTML = (c.weakening ? '<strong>放松</strong> · ' : '') +
+          c.label + '：' + c.before + ' → ' + c.after;
+        ul.appendChild(li);
+      }
+
+      // 倒计时由主进程持续推送
+      tick(d.leftMs || 0);
+    }
+
+    function tick(leftMs) {
+      const cd = document.getElementById('cd');
+      const input = document.getElementById('input');
+      const ok = document.getElementById('btnOk');
+      if (leftMs > 0) {
+        cd.textContent = fmtCd(leftMs);
+        document.getElementById('cdLabel').textContent = '冷静时间，结束后才能继续';
+        input.disabled = true;
+        ok.disabled = true;
+      } else {
+        cd.textContent = '可以了';
+        document.getElementById('cdLabel').textContent = '把上面那句话抄一遍';
+        input.disabled = false;
+        ok.disabled = false;
+        input.focus();
+      }
+    }
+
+    // 归一化（与主进程 friction.normalize 保持一致）
+    function norm(s) {
+      return String(s || '').replace(/[\s\u3000]+/g, '').replace(/[，。！？、,.!?"'“”‘’]/g, '').trim();
+    }
+
+    document.getElementById('btnOk').onclick = () => {
+      const v = document.getElementById('input').value;
+      if (norm(v) !== norm(expectPhrase)) {
+        document.getElementById('msg').textContent = '抄写不一致，请照原文再抄一遍';
+        return;
+      }
+      ipcRenderer.send('confirm-ok', {
+        reason: (document.getElementById('reason').value || '').trim(),
+      });
+    };
+    document.getElementById('btnCancel').onclick = () => ipcRenderer.send('confirm-cancel');
+    document.getElementById('input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') document.getElementById('btnOk').click();
+    });
+
+    ipcRenderer.on('confirm-data', (e, d) => paint(d));
+    ipcRenderer.on('confirm-tick', (e, d) => tick(d.leftMs || 0));
+    ipcRenderer.send('confirm-ready');
+  </script>
+</body>
+</html>

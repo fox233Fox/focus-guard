@@ -1,373 +1,1013 @@
-// Focus Guard - 主程序（MVP 集成层）
-// 串联：扩展上报(HTTP) + 前台检测(PowerShell) + 判定(judge) + 状态机(session) + 落库(store) + UI 窗口
-// 对齐决策：D9-D14, D17-D19
+// Focus Guard v2 - 主程序（集成层）
+// 串联：扩展上报(HTTP) + 前台/空闲检测(PowerShell) + 判定(judge) + 日层(day) + 块层(block) + 落库(store) + UI
+//
+// v2 与 v1 的结构差别（见 docs/decisions-focus-guard-v2.md）：
+//   · 拆掉 `if (session.active)` 总闸 → 常开监督（V2-4）
+//   · session 状态机 → 日层 Day + 块层 Block（V2-7/V2-8）
+//   · 首次走神弹「进入摩擦卡」而不是提醒卡（V2-10/V2-16）
+//   · 阻止 stage1 优先让扩展精确切回目标标签（修 F2）
+//   · 结束/退出/改配置三道摩擦（V2-22）
 
-const { app, Tray, Menu, nativeImage, BrowserWindow, ipcMain, shell } = require('electron');
+const { app, Tray, Menu, nativeImage, BrowserWindow, ipcMain, screen } = require('electron');
 const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const { getForegroundWindow } = require('./foreground');
-const { judge } = require('./judge');
-const { FocusSession } = require('./session');
+const { judge, applyIdle, BROWSER_PROCESSES } = require('./judge');
+const { Day } = require('./day');
 const { Store } = require('./store');
 const { focusWindowByPid, minimizeWindowsByPid, lockWorkstation } = require('./win32');
-const { loadConfig, saveConfig } = require('./config');
+const { loadConfig, saveConfig, CONFIG_VERSION } = require('./config');
+const { Cooldown, verifyPhrase, diffConfig, isWeakening, PHRASES } = require('./friction');
+const { buildCommand, syncAutostart } = require('./autostart');
+const { stopWorker: stopPsWorker, getMode: getDetectMode } = require('./foreground');
 
-const PORT = 17651;
-const POLL_MS = 1000;
-let activePort = PORT;         // 实际监听的端口（被占时会往后试）
-let cfgPath = '';              // config.json 路径（启动时设置）
+// 检测粒度：常驻 PowerShell 单次往返 6~20ms，400ms 轮询 CPU 占用约 2%，
+// 换来「切到分心站几乎立刻被抓到」。扩展上报事件还会额外触发一次立即轮询。
+const POLL_MS = 400;
+const SAVE_EVERY_MS = 60000;   // 定时落盘，崩溃也不丢当天数据
+
+let activePort = 17651;
+let cfgPath = '';
 
 // ---- 运行时状态 ----
 let tray = null;
 let pollTimer = null;
+let saveTimer = null;
 let store = null;
+let day = null;
+let dayId = 0;
+let CFG = {};
 let lastTab = null;            // 扩展上报的当前活动标签页
-let lastTargetPid = 0;         // 最近一个「专注」窗口的 pid（阻止时切回它）
-let lastDistractPid = 0;       // 最近一个「走神」窗口的 pid（阻止时最小化它）
-let reminderWin = null, reasonWin = null, summaryWin = null, settingsWin = null, historyWin = null, mainWin = null;
-let pendingEndSource = '';     // 记录触发结束的来源（tray / promptEnd）
-let CFG = {};                  // 用户配置（config.json）
-let session = new FocusSession();
+// V4-5：扩展连接状态。扩展没连上时判定是 unknown，必须让用户看见，
+// 否则他会以为「程序在监督」，实际上什么也识别不了。
+let lastReportAt = 0;          // 最后一次收到 /report 的时间（0 = 从未收到）
+let lastReportLogAt = 0;
+let extNoTabSince = 0;         // 连续「拿不到标签页」的起点
+let extWarnedAt = 0;           // 上次弹「扩展未连接」提示的时间
+let lastTargetPid = 0;         // 最近一个专注窗口 pid（阻止兜底用）
+let lastDistractPid = 0;
+let lastTargetTabId = 0;       // 最近一个专注标签 tabId（修 F2 用）
+let lastJudgment = { state: 'focus', away: false };
+let lastSavedAt = 0;
 
-// ---- 数据目录 ----
+// 窗口句柄
+const W = {
+  main: null, urge: null, reminder: null, breakWin: null,
+  confirm: null, summary: null, settings: null, history: null, restWin: null,
+};
+
+// 扩展指令队列（同一时刻只挂一条）
+let pendingCmd = null;
+let cmdSeq = 1;
+const acks = new Map();        // id -> {ok, err, at}
+
+// 摩擦流程状态（放主进程，关窗再开会接着算，不能靠重开窗口重置计时）
+let friction = null;           // {kind, cooldownMs, startedAt, changes, nextCfg, reason}
+let cdTimer = null;
+let pendingConfig = null;      // 等待摩擦确认的新配置
+
+// ---------- 数据目录 ----------
 function dataDir() {
   const d = path.join(app.getPath('userData'), 'data');
   if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
   return d;
 }
-function log(msg) { console.log(msg); }
-
-// ---------- UI 窗口 ----------
-function createReminderWin() {
-  if (reminderWin && !reminderWin.isDestroyed()) return reminderWin;
-  reminderWin = new BrowserWindow({
-    width: 340, height: 200, frame: false, resizable: false,
-    alwaysOnTop: true, skipTaskbar: false, show: false,
-    transparent: true, webPreferences: { nodeIntegration: true, contextIsolation: false },
-  });
-  reminderWin.loadFile(path.join(__dirname, 'ui', 'reminder.html'));
-  reminderWin.setAlwaysOnTop(true, 'screen-saver');
-  return reminderWin;
+// 日志同时写文件：用户在 GUI 里看不到控制台，出问题要能拿到证据
+let logStream = null;
+let logPath = '';
+function log(msg) {
+  const line = msg;
+  try { console.log(line); } catch (e) {}
+  try {
+    if (!logStream) {
+      logPath = path.join(dataDir(), 'focus-guard.log');
+      try {
+        if (fs.existsSync(logPath) && fs.statSync(logPath).size > 2 * 1024 * 1024) {
+          fs.renameSync(logPath, logPath + '.old');
+        }
+      } catch (e) {}
+      logStream = fs.createWriteStream(logPath, { flags: 'a' });
+    }
+    logStream.write(`[${new Date().toISOString()}] ${line}\n`);
+  } catch (e) { /* 日志失败绝不影响主流程 */ }
 }
 
-function showReminder(action) {
-  const win = createReminderWin();
-  if (!win.isVisible()) {
-    // 居中偏上显示；用 showInactive 不抢前台焦点，避免自己弹窗重置走神计时
-    const { screen } = require('electron');
-    const wa = screen.getPrimaryDisplay().workAreaSize;
-    const b = win.getBounds();
-    win.setPosition(Math.floor((wa.width - b.width) / 2), 40);
-    win.showInactive();
+// ---------- 通用窗口 ----------
+function makeWin(opts) {
+  const w = new BrowserWindow(Object.assign({
+    show: false, resizable: false,
+    webPreferences: { nodeIntegration: true, contextIsolation: false },
+  }, opts));
+  return w;
+}
+
+// ---- 窗口就绪投递 ----
+// 修 bug：原来 createXxxWin() 之后立刻 webContents.send()，但 loadFile 是异步的，
+// 首次 send 发生在渲染进程还没注册 ipcRenderer.on 之前 → 消息直接丢掉。
+// 用户看到的就是「卡片弹出来了，但上面没有输入框」。
+function markWinReady(win) {
+  if (!win || win.isDestroyed()) return;
+  win._pageReady = true;
+  if (win._lastPush) {
+    try { win.webContents.send(win._lastPush.channel, win._lastPush.payload); } catch (e) {}
   }
-  win.webContents.send('reminder-update', {
-    distractMs: action.distractMs, site: action.site, level: action.level,
-    text: CFG.remindText || '你走神了，请及时回到',
+}
+
+function pushWhenReady(win, channel, payload) {
+  win._lastPush = { channel, payload };
+  if (win._pageReady) {
+    try { win.webContents.send(channel, payload); } catch (e) {}
+  }
+}
+
+function attachReady(win) {
+  win.webContents.on('did-finish-load', () => markWinReady(win));
+  win.on('closed', () => { win._pageReady = false; win._lastPush = null; });
+  return win;
+}
+
+/**
+ * 关窗时清引用，但**只清自己那一份**。
+ * 直接写 `W.x.on('closed', () => { W.x = null; })` 有竞态：
+ * 'closed' 是延后派发的，如果这中间已经建了新的同名窗口，
+ * 旧窗口的 closed 回调会把新窗口的引用一起清掉，后续操作就全落到空对象上。
+ */
+function onClosedClear(win, key) {
+  win.on('closed', () => {
+    win._pageReady = false;
+    win._lastPush = null;
+    if (W[key] === win) W[key] = null;
   });
+}
+
+/** 等页面能画了再显示，避免白屏一闪 */
+function showCard(win) {
+  if (!win || win.isDestroyed()) return;
+  const doShow = () => {
+    if (win.isDestroyed() || win.isVisible()) return;
+    positionTopCenter(win);
+    win.showInactive();   // 不抢前台，避免自己弹窗被判定成「回到专注」
+  };
+  if (win._pageReady) doShow();
+  else win.once('ready-to-show', doShow);
+}
+
+// ---------- 进入摩擦卡（V2-10 / V2-16）----------
+function createUrgeWin() {
+  if (W.urge && !W.urge.isDestroyed()) return W.urge;
+  W.urge = makeWin({
+    width: 420, height: 390, frame: false, alwaysOnTop: true,
+    transparent: true, skipTaskbar: true, hasShadow: false,
+  });
+  W.urge.loadFile(path.join(__dirname, 'ui', 'urge.html'));
+  W.urge.setAlwaysOnTop(true, 'screen-saver');
+  attachReady(W.urge);
+  onClosedClear(W.urge, 'urge');
+  return W.urge;
+}
+
+function showUrge(action) {
+  const win = createUrgeWin();
+  const st = day.getStatus(Date.now());
+  const payload = {
+    needIntent: !!action.needIntent,
+    site: action.site || '',
+    distractMs: action.distractMs || 0,
+    intent: st.block ? st.block.intent : '',
+    creditsMs: st.creditsMs,
+    prefill: action.prefill || '',
+  };
+  pushWhenReady(win, 'urge-data', payload);
+  showCard(win);
+  log(`[URGE] 弹出进入摩擦卡 site=${payload.site} needIntent=${payload.needIntent} intent="${payload.intent}"`);
+}
+
+function positionTopCenter(win) {
+  const wa = screen.getPrimaryDisplay().workAreaSize;
+  const b = win.getBounds();
+  win.setPosition(Math.floor((wa.width - b.width) / 2), Math.floor(wa.height * 0.18));
+}
+
+function hideUrge() {
+  if (W.urge && !W.urge.isDestroyed() && W.urge.isVisible()) W.urge.hide();
+}
+
+// 摩擦卡是「状态」而不是「一次性事件」（V3-11）。
+// 旧实现只在 urge 动作触发时弹一次；用户回车 / 换页面 / 自己关掉之后，
+// 只要还停在摸鱼页，卡片就再也不回来了 —— 等于提醒被用户自己按没了。
+let _lastUrgeKey = '';
+
+function syncUrgeCard(j) {
+  if (!day || !day.supervising) { hideUrge(); return; }
+  const st = day.getStatus(Date.now());
+  if (st.onBreak || st.silenced) { hideUrge(); return; }
+
+  const distracting = j && j.state === 'distract' && !j.away;
+  if (!distracting) { hideUrge(); _lastUrgeKey = ''; return; }
+
+  const b = day.current;
+  const site = b ? (b.distractSite || '') : (j.site || '');
+  const distractMs = b ? (b.distractStart ? Date.now() - b.distractStart : 0) : st.nbDistractMs;
+  const payload = {
+    needIntent: !b,
+    site,
+    distractMs,
+    intent: b ? b.intent : '',
+    creditsMs: st.creditLeftMs,
+    prefill: b ? '' : (CFG.lastIntent || ''),
+  };
+
+  const win = createUrgeWin();
+  const visible = !win.isDestroyed() && win.isVisible();
+  // 每 400ms 轮询，只在「秒数/站点/额度/模式」变化时才推，避免刷屏
+  const key = [payload.needIntent, site, Math.floor(distractMs / 1000), Math.floor(payload.creditsMs / 60000)].join('|');
+  if (visible && key === _lastUrgeKey) return;
+  _lastUrgeKey = key;
+  pushWhenReady(win, 'urge-data', payload);
+  showCard(win);
+}
+
+/** 「回去继续」= 真的把我送回工作，而不是只把卡片关掉 */
+async function returnToWork() {
+  const b = day && day.current;
+  // ① 有任务声明且目标也在浏览器 → 切回目标标签
+  if (b && b.intent && lastTargetTabId && lastTargetPid === lastDistractPid) {
+    if (await tryActivateTab(lastTargetTabId)) return true;
+  }
+  // ② 目标在别的程序 → 切过去
+  if (lastTargetPid && lastDistractPid && lastTargetPid !== lastDistractPid) {
+    if (await focusWindowByPid(lastTargetPid)) return true;
+  }
+  // ③ 没有可回的地方 → 把分心窗口收走
+  if (lastDistractPid) {
+    const n = await minimizeWindowsByPid(lastDistractPid);
+    return n > 0;
+  }
+  return false;
+}
+
+// ---------- 持续走神提醒卡（沿用 v1）----------
+function createReminderWin() {
+  if (W.reminder && !W.reminder.isDestroyed()) return W.reminder;
+  W.reminder = makeWin({
+    width: 340, height: 200, frame: false, alwaysOnTop: true,
+    transparent: true, skipTaskbar: true,
+  });
+  W.reminder.loadFile(path.join(__dirname, 'ui', 'reminder.html'));
+  W.reminder.setAlwaysOnTop(true, 'screen-saver');
+  attachReady(W.reminder);
+  onClosedClear(W.reminder, 'reminder');
+  return W.reminder;
+}
+
+let toastSeq = 0;
+
+function showReminder(action) {
+  // 真实走神提醒会作废所有「过 5 秒自动关」的 toast，避免 toast 把提醒关掉
+  if ((action.distractMs || 0) > 0) toastSeq++;
+
+  // 摩擦卡还在屏幕上：把压力显示进摩擦卡，不要再叠一张提醒卡
+  // （叠上去会盖住输入框，用户根本没法写那句话）
+  if ((action.distractMs || 0) > 0 && W.urge && !W.urge.isDestroyed() && W.urge.isVisible()) {
+    const st = day.getStatus(Date.now());
+    pushWhenReady(W.urge, 'urge-data', {
+      needIntent: !st.block,
+      site: action.site || '',
+      distractMs: action.distractMs,
+      intent: st.block ? st.block.intent : '',
+      creditsMs: st.creditsMs,
+      level: action.level,
+      pulse: true,
+    });
+    log(`[REMIND] L${action.level} 压力显示在摩擦卡内（走神 ${Math.round(action.distractMs / 1000)}s）`);
+    return;
+  }
+
+  const win = createReminderWin();
+  pushWhenReady(win, 'reminder-update', {
+    distractMs: action.distractMs,
+    site: action.site,
+    level: action.level,
+    // toast 自带文案优先，否则用配置里的提醒文案
+    text: action.text || CFG.remindText || '你走神了，请及时回到',
+    intent: action.intent || '',
+    blocking: !!action.blocking,
+  });
+  showCard(win);
+  log(`[REMIND] L${action.level} 已走神 ${Math.round((action.distractMs || 0) / 1000)}s${action.blocking ? '（阻止阶段）' : ''}`);
+}
+
+/** 一次性提示卡（到达目标时长 / 块满结算），几秒后自动关，不干扰后续提醒 */
+function toast(text, intent, ms) {
+  const my = ++toastSeq;
+  showReminder({ distractMs: 0, site: '', level: 1, text, intent: intent || '', blocking: false });
+  setTimeout(() => { if (toastSeq === my) hideReminder(); }, ms || 5000);
+}
+
+// ---------- V4-7：短时间来回切页面 ----------
+// 只提醒 + 记录，不干预（用户明确要求）。抖动段本身由 Block.switchWatch 记进块小结。
+function handleThrash(a) {
+  const win = Math.round((a.windowMs || 0) / 1000);
+  const avg = Math.round((a.avgDwellMs || 0) / 1000);
+  const top = (a.sites || []).slice(0, 3)
+    .map((s) => `${s.site} ×${s.n}`).join('  ');
+  const msg = `⚠ ${win} 秒内切了 ${a.count} 次页面（平均每 ${avg} 秒一次）：${top}。两边都读不进去。`;
+
+  log(`[THRASH] 本块第 ${a.n} 次频繁切换：${win}s 内 ${a.count} 次，平均停留 ${avg}s，站点 ${top}`);
+  if (day) {
+    day.log.push({
+      t: Date.now(), type: 'thrash', count: a.count,
+      windowMs: a.windowMs, avgDwellMs: a.avgDwellMs, sites: a.sites,
+    });
+  }
+  toast(msg, day && day.current ? day.current.intent : '', 8000);
 }
 
 function hideReminder() {
-  if (reminderWin && !reminderWin.isDestroyed() && reminderWin.isVisible()) {
-    reminderWin.hide();
+  if (W.reminder && !W.reminder.isDestroyed() && W.reminder.isVisible()) W.reminder.hide();
+}
+
+// ---------- 休息倒计时窗 ----------
+function createBreakWin() {
+  if (W.breakWin && !W.breakWin.isDestroyed()) return W.breakWin;
+  W.breakWin = makeWin({
+    width: 300, height: 190, frame: false, alwaysOnTop: true,
+    transparent: true, skipTaskbar: true,
+  });
+  W.breakWin.loadFile(path.join(__dirname, 'ui', 'break.html'));
+  W.breakWin.setAlwaysOnTop(true, 'screen-saver');
+  attachReady(W.breakWin);
+  const wa = screen.getPrimaryDisplay().workAreaSize;
+  W.breakWin.once('ready-to-show', () => {
+    W.breakWin.setPosition(wa.width - 320, wa.height - 210);
+    W.breakWin.showInactive();
+  });
+  onClosedClear(W.breakWin, 'breakWin');
+  return W.breakWin;
+}
+
+function showBreakWin() {
+  const win = createBreakWin();
+  const st = day.getStatus(Date.now());
+  pushWhenReady(win, 'break-update', { leftMs: st.breakLeftMs, creditsMs: st.creditsMs });
+  if (win._pageReady && !win.isVisible()) win.showInactive();
+}
+
+function updateBreakWin() {
+  if (!W.breakWin || W.breakWin.isDestroyed() || !W.breakWin.isVisible()) return;
+  const st = day.getStatus(Date.now());
+  pushWhenReady(W.breakWin, 'break-update', { leftMs: st.breakLeftMs, creditsMs: st.creditsMs });
+}
+
+function hideBreakWin() {
+  if (W.breakWin && !W.breakWin.isDestroyed() && W.breakWin.isVisible()) W.breakWin.hide();
+}
+
+// ---------- 休息回到工作的询问卡（V3-3）----------
+function createRestWin() {
+  if (W.restWin && !W.restWin.isDestroyed()) return W.restWin;
+  W.restWin = makeWin({
+    width: 400, height: 230, frame: false, alwaysOnTop: true,
+    transparent: true, skipTaskbar: true, hasShadow: false,
+  });
+  W.restWin.loadFile(path.join(__dirname, 'ui', 'rest.html'));
+  W.restWin.setAlwaysOnTop(true, 'screen-saver');
+  attachReady(W.restWin);
+  onClosedClear(W.restWin, 'restWin');
+  return W.restWin;
+}
+
+function showRestPrompt(action) {
+  const win = createRestWin();
+  pushWhenReady(win, 'rest-data', {
+    creditLeftMs: action.creditLeftMs || 0,
+    intent: action.intent || '',
+  });
+  showCard(win);
+  log(`[REST] 回到工作，还剩 ${Math.round((action.creditLeftMs || 0) / 60000)} 分钟额度，询问是否继续工作`);
+}
+
+function hideRestWin() {
+  if (W.restWin && !W.restWin.isDestroyed() && W.restWin.isVisible()) W.restWin.hide();
+}
+
+// ---------- 摩擦确认窗 ----------
+function createConfirmWin() {
+  if (W.confirm && !W.confirm.isDestroyed()) {
+    // 复用已有窗口时必须确保它「真的看得见」：
+    // 只 focus() 一个隐藏/最小化/被压在后面的窗口 = 用户眼里什么都没发生。
+    try {
+      if (W.confirm.isMinimized()) W.confirm.restore();
+      if (!W.confirm.isVisible()) W.confirm.show();
+      W.confirm.setAlwaysOnTop(true, 'screen-saver');
+      W.confirm.moveTop();
+      W.confirm.focus();
+    } catch (e) { log(`[FRICTION] 复用确认窗失败：${e.message}`); }
+    return W.confirm;
+  }
+  W.confirm = makeWin({
+    width: 460, height: 460, alwaysOnTop: true, skipTaskbar: true,
+  });
+  W.confirm.loadFile(path.join(__dirname, 'ui', 'confirm.html'));
+  W.confirm.setAlwaysOnTop(true, 'screen-saver');
+  attachReady(W.confirm);
+  W.confirm.once('ready-to-show', () => {
+    if (!W.confirm || W.confirm.isDestroyed()) return;
+    W.confirm.center();
+    W.confirm.show();
+    W.confirm.moveTop();
+    W.confirm.focus();
+  });
+  // 任何时候被压下去，重新置顶（避免用户以为「点了没反应」）
+  W.confirm.on('show', () => { try { W.confirm.moveTop(); } catch (e) {} });
+  onClosedClear(W.confirm, 'confirm');
+  return W.confirm;
+}
+
+function pushConfirmData() {
+  if (!friction) return;
+  const now = Date.now();
+  const leftMs = Math.max(0, friction.startedAt + friction.cooldownMs - now);
+  const payload = {
+    title: friction.title,
+    desc: friction.desc,
+    changes: friction.changes || [],
+    phrase: PHRASES[friction.phraseKey] || '',
+    leftMs,
+    askReason: !!friction.askReason,
+  };
+  if (W.confirm && !W.confirm.isDestroyed()) {
+    W.confirm.webContents.send('confirm-data', payload);
   }
 }
 
-function createReasonWin() {
-  if (reasonWin && !reasonWin.isDestroyed()) { reasonWin.focus(); return reasonWin; }
-  reasonWin = new BrowserWindow({
-    width: 440, height: 380, resizable: false, show: false, modal: false,
-    alwaysOnTop: true, webPreferences: { nodeIntegration: true, contextIsolation: false },
-  });
-  reasonWin.loadFile(path.join(__dirname, 'ui', 'reason.html'));
-  reasonWin.setAlwaysOnTop(true, 'screen-saver');
-  reasonWin.center();
-  reasonWin.show();
-  return reasonWin;
+function startFriction(spec) {
+  const replaced = friction ? friction.kind : '';
+  friction = Object.assign({
+    cooldownMs: 60000,
+    changes: [],
+    askReason: false,
+  }, spec);
+  friction.startedAt = Date.now();
+  log(`[FRICTION] 打开确认窗：${friction.kind}（冷却 ${Math.round(friction.cooldownMs / 1000)}s）`
+    + (replaced && replaced !== friction.kind ? `，替换掉未完成的 ${replaced}` : ''));
+  createConfirmWin();
+  setTimeout(pushConfirmData, 300);
+  if (cdTimer) clearInterval(cdTimer);
+  cdTimer = setInterval(() => {
+    if (!friction) { clearInterval(cdTimer); cdTimer = null; return; }
+    const leftMs = Math.max(0, friction.startedAt + friction.cooldownMs - Date.now());
+    if (W.confirm && !W.confirm.isDestroyed()) {
+      W.confirm.webContents.send('confirm-tick', { leftMs });
+    }
+    if (leftMs === 0 && cdTimer) { clearInterval(cdTimer); cdTimer = null; }
+  }, 500);
 }
 
-function createSummaryWin(summary) {
-  if (summaryWin && !summaryWin.isDestroyed()) summaryWin.close();
-  summaryWin = new BrowserWindow({
-    width: 420, height: 560, resizable: false, show: false,
-    webPreferences: { nodeIntegration: true, contextIsolation: false },
-  });
-  summaryWin.loadFile(path.join(__dirname, 'ui', 'summary.html'));
-  summaryWin.once('ready-to-show', () => {
-    summaryWin.webContents.send('summary-data', summary);
-    summaryWin.center();
-    summaryWin.show();
-  });
+function cancelFriction() {
+  friction = null;
+  if (cdTimer) { clearInterval(cdTimer); cdTimer = null; }
+  // 关键：先把引用清掉再关窗。
+  // 旧写法 close() 之后靠 'closed' 事件把 W.confirm 置 null，
+  // 这中间如果又开一次确认窗，会拿到一个正在销毁的窗口 → focus() 一个将死窗口 →
+  // 什么都不显示，用户看到的就是「点退出没反应」。
+  const w = W.confirm;
+  W.confirm = null;
+  if (w && !w.isDestroyed()) w.close();
 }
 
-// ---------- 设置面板 ----------
+// ---------- 小结窗 ----------
+function createSummaryWin(summary, title) {
+  if (W.summary && !W.summary.isDestroyed()) W.summary.close();
+  W.summary = makeWin({ width: 440, height: 600, skipTaskbar: true });
+  W.summary.loadFile(path.join(__dirname, 'ui', 'summary.html'));
+  W.summary.once('ready-to-show', () => {
+    W.summary.webContents.send('summary-data', summary);
+    W.summary.webContents.send('summary-title', title || '块结算');
+    W.summary.center();
+    W.summary.show();
+  });
+  onClosedClear(W.summary, 'summary');
+}
+
+// ---------- 设置 / 历史 ----------
 function createSettingsWin() {
-  if (settingsWin && !settingsWin.isDestroyed()) { settingsWin.focus(); return settingsWin; }
-  settingsWin = new BrowserWindow({
-    width: 520, height: 720, resizable: false, show: false,
-    webPreferences: { nodeIntegration: true, contextIsolation: false },
+  if (W.settings && !W.settings.isDestroyed()) { W.settings.focus(); return W.settings; }
+  W.settings = makeWin({ width: 560, height: 780 });
+  W.settings.loadFile(path.join(__dirname, 'ui', 'settings.html'));
+  W.settings.once('ready-to-show', () => {
+    W.settings.webContents.send('settings-data', CFG);
+    W.settings.center();
+    W.settings.show();
   });
-  settingsWin.loadFile(path.join(__dirname, 'ui', 'settings.html'));
-  settingsWin.once('ready-to-show', () => {
-    settingsWin.webContents.send('settings-data', CFG);
-    settingsWin.center();
-    settingsWin.show();
-  });
-  settingsWin.on('closed', () => { settingsWin = null; });
-  return settingsWin;
+  onClosedClear(W.settings, 'settings');
+  return W.settings;
 }
 
-// ---------- 历史窗口 ----------
 function createHistoryWin() {
-  if (historyWin && !historyWin.isDestroyed()) { historyWin.focus(); return historyWin; }
-  historyWin = new BrowserWindow({
-    width: 460, height: 640, resizable: false, show: false,
-    webPreferences: { nodeIntegration: true, contextIsolation: false },
+  if (W.history && !W.history.isDestroyed()) { W.history.focus(); return W.history; }
+  W.history = makeWin({ width: 520, height: 700 });
+  W.history.loadFile(path.join(__dirname, 'ui', 'history.html'));
+  W.history.once('ready-to-show', () => {
+    const list = store ? store.recentDays(14) : [];
+    W.history.webContents.send('history-data', list);
+    W.history.center();
+    W.history.show();
   });
-  historyWin.loadFile(path.join(__dirname, 'ui', 'history.html'));
-  historyWin.once('ready-to-show', () => {
-    const list = (store && store.recentSessions) ? store.recentSessions(10) : [];
-    historyWin.webContents.send('history-data', list);
-    historyWin.center();
-    historyWin.show();
-  });
-  historyWin.on('closed', () => { historyWin = null; });
-  return historyWin;
+  onClosedClear(W.history, 'history');
+  return W.history;
 }
 
 // ---------- 主控制界面 ----------
 function createMainWin() {
-  if (mainWin && !mainWin.isDestroyed()) { mainWin.show(); mainWin.focus(); return mainWin; }
-  mainWin = new BrowserWindow({
-    width: 440, height: 500, resizable: false, show: false,
-    webPreferences: { nodeIntegration: true, contextIsolation: false },
-  });
-  mainWin.loadFile(path.join(__dirname, 'ui', 'main.html'));
-  mainWin.once('ready-to-show', () => {
+  if (W.main && !W.main.isDestroyed()) { W.main.show(); W.main.focus(); return W.main; }
+  W.main = makeWin({ width: 460, height: 560 });
+  W.main.loadFile(path.join(__dirname, 'ui', 'main.html'));
+  W.main.once('ready-to-show', () => {
     pushMainStatus();
-    mainWin.center();
-    mainWin.show();
+    W.main.center();
+    W.main.show();
   });
-  // 点关闭 → 最小化到托盘（常驻，不退出）
-  mainWin.on('close', (e) => {
-    if (!mainWin._reallyQuit) {
-      e.preventDefault();
-      mainWin.hide();
-    }
+  W.main.on('close', (e) => {
+    if (!W.main._reallyQuit) { e.preventDefault(); W.main.hide(); }
   });
-  mainWin.on('closed', () => { mainWin = null; });
-  return mainWin;
+  onClosedClear(W.main, 'main');
+  return W.main;
 }
 
-// 把当前 session 状态推给主界面
 function pushMainStatus() {
-  if (!mainWin || mainWin.isDestroyed()) return;
-  const st = session.getStatus ? session.getStatus() : { active: session.active, isDistracting: false };
-  // 补一个 total 走神累计（含已结算段），主界面「专注中」展示用
-  st.distractTotalMs = (session.totalDistractMs || 0) + (st.isDistracting ? st.distractMs : 0);
-  mainWin.webContents.send('main-status', st);
+  if (!W.main || W.main.isDestroyed() || !day) return;
+  const st = day.getStatus(Date.now());
+  // V4-5：把扩展连接状态一起给界面，没连上时必须显眼
+  st.ext = {
+    connected: !!lastReportAt,
+    lastReportAt,
+    noTab: !!extNoTabSince,
+    url: (lastTab && lastTab.url) ? lastTab.url : '',
+  };
+  W.main.webContents.send('main-status', st);
 }
 
-// 应用新配置：保存文件 + 重建 session（保留 active 状态）+ 刷新托盘
+// ---------- 配置应用 ----------
 function applyConfig(newCfg) {
-  const wasActive = session.active;
-  const saved = saveConfig(cfgPath, newCfg);
+  // 界面回传的配置可能丢了版本号，补上，避免下次启动误触发迁移
+  newCfg.configVersion = CONFIG_VERSION;
   CFG = newCfg;
-  // 重建 session 用新阈值（若在专注中，保留已累计状态会较复杂，直接重建会话）
-  session = new FocusSession(CFG);
-  if (wasActive) {
-    session.start(Date.now());
-    log('[CONFIG] 已应用新配置，专注会话已按新阈值重建');
+  saveConfig(cfgPath, newCfg);
+  invalidateEffCfg();
+  if (day) day.reconfigure(newCfg);
+  syncAutostartIfNeeded();
+  log('[CONFIG] 已保存并生效');
+  updateTray();
+  pushMainStatus();
+}
+
+let autostartCmd = '';
+let autostartFailed = false;
+async function syncAutostartIfNeeded() {
+  // 测试/CI 环境禁止碰注册表（写 Run 项是不可逆的机器状态变更）
+  if (process.env.FG_DISABLE_AUTOSTART === '1') {
+    log('[AUTOSTART] 已由 FG_DISABLE_AUTOSTART 禁用，跳过');
+    return;
   }
-  log(`[CONFIG] 已保存并生效（${saved ? '已写入 config.json' : '保存失败'}）`);
-  updateTray();
+  try {
+    const want = !!CFG.autostart;
+    // ---- V4-2 快速路径：正常开机 0 次 PowerShell 调用 ----
+    // 旧实现每次启动都要「读注册表 → 不一致就写 → 再读确认」，最多 3 次 spawn，
+    // 而开机时 PowerShell 冷启动每次 1~3 秒，全压在窗口显示之前。
+    // 现在用 config 里记的 autostartApplied 比对期望命令：一致就直接跳过。
+    if (want && CFG.autostartApplied === autostartCmd) {
+      log('[AUTOSTART] 已是最新，跳过注册表读取');
+      autostartFailed = false;
+      return;
+    }
+    if (!want && !CFG.autostartApplied) {
+      log('[AUTOSTART] 未启用，跳过注册表读取');
+      autostartFailed = false;
+      return;
+    }
+
+    const r = await syncAutostart(autostartCmd, want);
+    if (r.changed) {
+      log(`[AUTOSTART] ${want ? '已写入注册表 Run 项' : '已移除'}`);
+    } else if (want && r.now !== autostartCmd) {
+      // 想开但没写成：最常见原因是权限/安全软件拦截，必须让用户看见
+      log('[AUTOSTART] ⚠ 写入失败：开机自启未生效（可能被权限或安全软件拦截）');
+      autostartFailed = true;
+      return;
+    } else {
+      autostartFailed = false;
+    }
+    // 记下「实际落盘的命令」，下次开机直接走快速路径
+    const landed = want ? r.now : null;
+    CFG.autostartApplied = (landed === autostartCmd) ? autostartCmd : '';
+    saveConfig(cfgPath, CFG);
+  } catch (e) {
+    log(`[AUTOSTART] 同步失败：${e.message}`);
+    autostartFailed = true;
+  }
 }
 
-// ---------- session 流程 ----------
-function startSession() {
-  if (session.active) { log('[SESSION] 已在进行中'); return; }
-  session = new FocusSession(CFG);
-  session.start(Date.now());
-  hideReminder();
-  log(`[SESSION] 开始专注 ${new Date().toLocaleTimeString('zh-CN')}`);
-  updateTray();
-  pushMainStatus();
-}
-
-// 请求结束：先弹理由窗口（D14 必填理由）
-function requestEnd(source) {
-  if (!session.active) return;
-  pendingEndSource = source || 'tray';
-  hideReminder();
-  createReasonWin();
-}
-
-// 真正结束（拿到理由后）
-function finishSession(reason) {
-  if (!session.active) return;
-  const summary = session.end(Date.now(), reason);
-  try { store.saveSession(summary); } catch (e) { log(`[STORE] 保存失败: ${e.message}`); }
-  closeReasonWin();
-  hideReminder();
-  log(`[SESSION] 结束，理由: ${reason || '(无)'}，专注 ${Math.round(summary.focusMs / 1000)}s`);
-  createSummaryWin(summary);
-  updateTray();
-  pushMainStatus();
-}
-
-function closeReasonWin() {
-  if (reasonWin && !reasonWin.isDestroyed()) reasonWin.close();
-  reasonWin = null;
-}
-
-// ---------- 白名单（D18 当场加白名单） ----------
-// 从 URL 提取域名（hostname），供「当前站点加入白名单」
+// ---------- 白名单 ----------
 function extractDomain(url) {
   try { return new URL(url).hostname; } catch (e) { return ''; }
 }
 
-// 把当前活动标签页的站点加入白名单，保存配置，判定即时生效
-function whitelistCurrentSite() {
-  if (!lastTab || !lastTab.url || !/^https?:/.test(lastTab.url)) {
-    log('[WL] 当前无有效网页标签页，无法加白名单');
-    return false;
-  }
-  const domain = extractDomain(lastTab.url);
-  if (!domain) return false;
-  if (!CFG.targetSites.includes(domain)) {
-    CFG.targetSites.push(domain);
-  }
-  const saved = saveConfig(cfgPath, CFG);
-  log(`[WL] 已把 ${domain} 加入白名单（${saved ? '已保存' : '保存失败'}），判定即时生效`);
-  // 若当前正因这个站走神，立即结束本段走神
-  if (session.active && session.distractStart) {
-    const now = Date.now();
-    session.tick(now, { state: 'focus' });
-    hideReminder();
-  }
-  return true;
+// 判定用的配置：永久白名单（config）+ 本块临时放行（block.tempSites）。
+// 缓存一份，块切换/配置变更时 invalidate，避免每 400ms 重建对象。
+let _effCfg = null;
+function invalidateEffCfg() { _effCfg = null; }
+function effectiveCfg() {
+  if (_effCfg) return _effCfg;
+  const temp = (day && day.current) ? day.current.tempSites : null;
+  if (!temp || !temp.length) { _effCfg = CFG; return _effCfg; }
+  _effCfg = Object.assign({}, CFG, { targetSites: CFG.targetSites.concat(temp) });
+  return _effCfg;
 }
 
-// 从白名单移除某站点（可选：托盘菜单）
+/**
+ * 「这是工作，放行此站」（V4-4）。
+ * 默认只对**当前块**生效，块结束自动失效；想永久放行请去设置面板（那里会走降级摩擦）。
+ * 这样既不会卡住真的要用工作站的场景，也不会一键把 B 站永久拉白。
+ * @param {string} [note] 为什么放行（进块小结，用于复盘）
+ */
+function whitelistCurrentSite(note) {
+  if (!lastTab || !lastTab.url || !/^https?:/.test(lastTab.url)) {
+    log('[WL] 当前无有效网页标签页');
+    return { ok: false, reason: 'noTab' };
+  }
+  const domain = extractDomain(lastTab.url);
+  if (!domain) return { ok: false, reason: 'noDomain' };
+
+  if (CFG.targetSites.includes(domain)) {
+    log(`[WL] ${domain} 已在永久白名单`);
+    hideUrge();
+    hideReminder();
+    return { ok: true, scope: 'permanent' };
+  }
+
+  const b = day && day.current;
+  if (!b) {
+    // 没有块（刚收工/刚结束）→ 只能落到永久白名单
+    CFG.targetSites.push(domain);
+    saveConfig(cfgPath, CFG);
+    if (day) day.reconfigure(CFG);
+    invalidateEffCfg();
+    log(`[WL] 没有进行中的块，已把 ${domain} 加入永久白名单`);
+    hideUrge();
+    hideReminder();
+    return { ok: true, scope: 'permanent' };
+  }
+
+  b.allowSite(domain, note, Date.now());
+  invalidateEffCfg();
+  log(`[WL] 本块临时放行 ${domain}${note ? `（${note}）` : ''}（块结束后自动失效）`);
+
+  // 立刻结束本段走神
+  if (b.distractStart) day.tick(Date.now(), { state: 'focus', away: false });
+  hideUrge();
+  hideReminder();
+  return { ok: true, scope: 'block' };
+}
+
 function unwhitelistSite(domain) {
   CFG.targetSites = CFG.targetSites.filter((s) => s !== domain);
   saveConfig(cfgPath, CFG);
+  if (day) day.reconfigure(CFG);
+  invalidateEffCfg();
   log(`[WL] 已从白名单移除 ${domain}`);
+  updateTray();
+}
+
+// ---------- 扩展指令通道（修 F2）----------
+function queueCommand(cmd) {
+  cmd.id = cmdSeq++;
+  cmd.ts = Date.now();
+  pendingCmd = cmd;
+  return cmd.id;
+}
+
+function nextCmd() {
+  if (!pendingCmd) return null;
+  if (Date.now() - pendingCmd.ts > 6000) { pendingCmd = null; return null; }
+  const c = pendingCmd;
+  pendingCmd = null;
+  return c;
+}
+
+/** 让扩展切回目标标签；等 ack，超时返回 false */
+function tryActivateTab(tabId, timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    if (!tabId) { resolve(false); return; }
+    const id = queueCommand({ type: 'activateTab', tabId });
+    const timer = setTimeout(() => {
+      acks.delete(id);
+      resolve(false);
+    }, timeoutMs);
+    const iv = setInterval(() => {
+      const a = acks.get(id);
+      if (!a) return;
+      clearInterval(iv); clearTimeout(timer);
+      acks.delete(id);
+      resolve(!!a.ok);
+    }, 120);
+  });
 }
 
 // ---------- 动作处理 ----------
 async function handleAction(a) {
   switch (a.type) {
+    case 'urge':
+      showUrge(a);
+      break;
+
     case 'remind':
       showReminder(a);
       break;
+
     case 'returned':
+      hideUrge();
       hideReminder();
-      log(`[FOCUS] 回到专注（走神 ${Math.round(a.distractMs / 1000)}s @ ${a.site}）`);
+      log(`[FOCUS] 回到专注（走神 ${Math.round(a.distractMs / 1000)}s）`);
       break;
+
+    case 'away':
+      log('[AWAY] 判定离开 PC，暂停计时');
+      break;
+
+    case 'back':
+      log(`[AWAY] 回到 PC（离开 ${Math.round(a.awayMs / 1000)}s）`);
+      break;
+
+    case 'breakEnd':
+      hideBreakWin();
+      log('[BREAK] 休息结束，回到专注态');
+      break;
+
+    case 'restStart': {
+      // 有额度 → 静默吸收，不提醒（V3-2）
+      hideUrge();
+      hideReminder();
+      log(`[REST] 开始用额度休息，还剩 ${Math.round((a.creditLeftMs || 0) / 60000)} 分钟（期间不提醒）`);
+      break;
+    }
+
+    case 'restEnd':
+      hideBreakWin();
+      log(`[REST] 额度用完${a.exhausted ? '（耗尽）' : `（释放 ${Math.round((a.releasedMs || 0) / 60000)} 分钟）`}`);
+      break;
+
+    case 'restPrompt':
+      showRestPrompt(a);
+      break;
+
+    case 'thrash':
+      handleThrash(a);
+      break;
+
+    case 'silenceEnd':
+      log('[SILENCE] 静默结束');
+      break;
+
+    case 'targetReached':
+      log(`[BLOCK] 到达目标时长 ${Math.round(a.focusMs / 60000)}min，可用休息额度 ${Math.round((a.creditTotalMs || 0) / 60000)}min`);
+      toast(
+        `到目标了：已专注 ${Math.round(a.focusMs / 60000)} 分钟，可用休息额度 ${Math.round((a.creditTotalMs || 0) / 60000)} 分钟`,
+        day.current ? day.current.intent : ''
+      );
+      break;
+
     case 'block':
-      if (a.stage === 1) {
-        log(`[BLOCK] ⚡ 阻止触发：最小化分心窗口 + 切回目标窗口 @ ${a.site}`);
-        // ① 最小化分心窗口（Edge），把分心站从眼前收走
-        let minimized = 0;
-        if (lastDistractPid) minimized = await minimizeWindowsByPid(lastDistractPid);
-        // ② 激活目标窗口（枚举顶层窗口 + SwitchToThisWindow，绕过前台锁）
-        let ok = false;
-        if (lastTargetPid) ok = await focusWindowByPid(lastTargetPid);
-        if (!ok) {
-          // 仍失败：强制置顶提醒卡兜底，确保可感知
-          log(`[BLOCK] 切窗口未完全生效（最小化 ${minimized} 个窗口），改用强制提醒兜底`);
-          forceReminderFront();
-        } else {
-          log(`[BLOCK] 已最小化 ${minimized} 个分心窗口并切回目标窗口`);
-        }
-      } else if (a.stage === 2) {
-        log(`[BLOCK] ⚡ 锁屏强制冷静 @ ${a.site}`);
-        hideReminder();
-        await lockWorkstation();
-      }
+      await handleBlock(a);
       break;
-    case 'promptEnd':
-      log(`[BLOCK] 引导结束 @ ${a.site}`);
-      if (!reasonWin || (reasonWin && reasonWin.isDestroyed())) {
-        requestEnd('promptEnd');
+
+    case 'blockSettled': {
+      const s = a.summary;
+      invalidateEffCfg();   // 块结束（自动/超时）：临时放行失效
+      saveDay();
+      log(`[BLOCK] 结算：专注 ${(s.focusMs / 60000).toFixed(1)}min，额度 ${Math.round((s.creditTotalMs || 0) / 60000)}min（已释放 ${Math.round((s.creditLeftMs || 0) / 60000)}min）(${s.reason})`);
+      if (s.reason === 'manual') {
+        createSummaryWin(s, '块结算');
+      } else if (s.reason === 'max') {
+        // 到最大时长：轻提示，不弹大窗
+        toast(
+          `这一块已满 ${Math.round(day.cfg.blockMaxMs / 60000)} 分钟，已结算，可用休息额度 ${Math.round((s.creditTotalMs || 0) / 60000)} 分钟`,
+          s.intent
+        );
       }
+      updateTray();
+      pushMainStatus();
       break;
+    }
   }
 }
 
-// 阻止兜底：把提醒卡置顶到最前 + 置于屏幕中央，确保可感知
-function forceReminderFront() {
-  if (!reminderWin || reminderWin.isDestroyed()) return;
-  const { screen } = require('electron');
-  const wa = screen.getPrimaryDisplay().workAreaSize;
-  const b = reminderWin.getBounds();
-  reminderWin.setPosition(Math.floor((wa.width - b.width) / 2), Math.floor((wa.height - b.height) / 2));
-  reminderWin.setAlwaysOnTop(true, 'screen-saver');
-  reminderWin.show();
-  reminderWin.focus();
-  reminderWin.flashFrame(true);
+async function handleBlock(a) {
+  if (a.stage === 2) {
+    log('[BLOCK] ⚡ 锁屏强制冷静');
+    hideUrge();
+    hideReminder();
+    await lockWorkstation();
+    return;
+  }
+  if (a.stage !== 1) return;
+
+  const noBlock = !!a.noBlock;
+  log(`[BLOCK] ⚡ stage1${a.repeat ? '（再次强制）' : ''}${noBlock ? ' 无块' : ''} @ ${a.site}`);
+
+  let ok = false;
+  const browserPid = lastDistractPid;
+  const targetPid = lastTargetPid;
+  // 目标在「另一个程序」里（终端/编辑器），才值得切过去；
+  // 目标就在浏览器里时，切进程等于没切，必须切标签。
+  const targetInOtherApp = targetPid && browserPid && targetPid !== browserPid;
+
+  // ① 有任务声明且目标也在浏览器 → 让扩展精确切回目标标签（修 F2）
+  if (!noBlock && lastTargetTabId && !targetInOtherApp) {
+    ok = await tryActivateTab(lastTargetTabId);
+    log(ok
+      ? `[BLOCK] 扩展已切回目标标签 tabId=${lastTargetTabId}`
+      : `[BLOCK] 扩展切标签失败（tabId=${lastTargetTabId}），转下一招`);
+  }
+
+  // ② 目标在别的程序 → 切过去
+  if (!ok && targetInOtherApp) {
+    ok = await focusWindowByPid(targetPid);
+    log(ok ? `[BLOCK] Win32 已切回目标程序 pid=${targetPid}` : '[BLOCK] Win32 切窗口失败，转下一招');
+  }
+
+  // ③ 没有可切的目标（或都失败了）→ 把分心窗口收走
+  //    无块状态走的就是这一招：没有任务声明就没有「该回到哪」，只能收走。
+  if (!ok && browserPid) {
+    const n = await minimizeWindowsByPid(browserPid);
+    log(`[BLOCK] 已最小化 ${n} 个分心窗口`);
+    ok = n > 0;
+  }
+
+  // ④ 最后兜底：强制置顶提醒卡
+  if (!ok) {
+    forceReminderFront();
+    log('[BLOCK] 所有强制方式失败，改用强制置顶提醒兜底');
+  } else {
+    hideReminder();
+  }
+  log(`[BLOCK] 强制结果：${ok ? '已把注意力拉走' : '只能靠置顶提醒（切标签/切窗口/最小化都失败）'}`
+    + `  browserPid=${browserPid} targetPid=${targetPid} targetTab=${lastTargetTabId}`);
 }
 
-// 判断前台是否是 Focus Guard 自己的窗口（提醒/理由/小结）。
-// 自己的窗口抢到前台时，不能算「回到专注」，否则会自己重置走神计时（自相矛盾）。
+function forceReminderFront() {
+  const win = createReminderWin();
+  if (!win || win.isDestroyed()) return;
+  const wa = screen.getPrimaryDisplay().workAreaSize;
+  const b = win.getBounds();
+  win.setPosition(Math.floor((wa.width - b.width) / 2), Math.floor((wa.height - b.height) / 2));
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.show();
+  win.focus();
+  win.flashFrame(true);
+}
+
 function isOwnWindowFocused() {
-  for (const w of [reminderWin, reasonWin, summaryWin]) {
+  for (const w of [W.urge, W.reminder, W.confirm, W.breakWin, W.summary, W.main, W.settings, W.history]) {
     if (w && !w.isDestroyed() && w.isFocused()) return true;
   }
   return false;
 }
 
+// ---------- 落盘 ----------
+function saveDay() {
+  if (!day || !store) return;
+  try {
+    dayId = store.saveDay(day.getSummary(Date.now()), dayId || undefined);
+    lastSavedAt = Date.now();
+  } catch (e) {
+    log(`[STORE] 保存失败：${e.message}`);
+  }
+}
+
 // ---------- 轮询 ----------
+/**
+ * V4-5：扩展连接状态跟踪。
+ * 连续 15 秒拿不到标签页就提示一次，之后每 5 分钟再提一次。
+ * 必须让用户知道「现在监督是失效的」，否则他会以为程序在管事，实际什么都识别不了。
+ */
+function trackExtension(j) {
+  if (!j || j.reason !== 'noTab') {
+    extNoTabSince = 0;
+    return;
+  }
+  const now = Date.now();
+  if (!extNoTabSince) extNoTabSince = now;
+  if (now - extNoTabSince < 15000) return;
+  if (now - extWarnedAt < 5 * 60000) return;
+  extWarnedAt = now;
+  const msg = lastReportAt
+    ? `扩展已断开（最后上报 ${Math.round((now - lastReportAt) / 1000)} 秒前）：识别不到当前网页，监督暂时失效`
+    : '扩展从未连上：识别不到当前网页。请在 edge://extensions 加载 extension 文件夹并点刷新';
+  log(`[EXT] ⚠ ${msg}`);
+  toast(msg, day && day.current ? day.current.intent : '');
+}
+
+let pollRunning = false;
+// 硬开关：无头测试里直接关掉，连已经排上的定时器也不再执行（见 _debug.setPolling）
+let pollingEnabled = true;
+let pollPending = false;
+let pollDebounce = null;
+
+/** 事件驱动：扩展上报新标签页时立刻判一次，不等下一个轮询周期 */
+function schedulePoll(delay = 0) {
+  if (pollDebounce) return;
+  pollDebounce = setTimeout(() => { pollDebounce = null; poll(); }, delay);
+}
+
 async function poll() {
+  if (!pollingEnabled) return;
+  if (pollRunning) { pollPending = true; return; }
+  pollRunning = true;
+  try {
+    await pollOnce();
+  } catch (e) {
+    log(`[POLL] 异常：${e && e.message}`);
+  } finally {
+    pollRunning = false;
+    if (pollPending) { pollPending = false; schedulePoll(0); }
+  }
+}
+
+async function pollOnce() {
   let fw = null;
   try { fw = await getForegroundWindow(); } catch (e) { /* 忽略 */ }
-  if (!fw) return;
-
-  // 自己的窗口在前台：维持当前走神状态，不判定为「回到专注」
-  if (isOwnWindowFocused()) {
-    if (session.active && session.distractStart) {
-      const actions = session.tick(Date.now(), { state: 'distract', site: session.distractSite || 'unknown' });
-      for (const a of actions) await handleAction(a);
-    }
+  if (!fw || !day) {
+    if (!fw) poll._misses = (poll._misses || 0) + 1;
     return;
   }
 
-  const judgment = judge(fw, lastTab, CFG);
+  // 自己的窗口在前台：沿用上次判定，避免自己弹窗被当成「回到专注」
+  if (isOwnWindowFocused()) {
+    const acts = day.tick(Date.now(), lastJudgment);
+    for (const a of acts) await handleAction(a);
+    syncUrgeCard(lastJudgment);
+    trackExtension(lastJudgment);
+    return;
+  }
 
-  // 记录最近一个「专注」窗口 pid（阻止时切回它）、「走神」窗口 pid（阻止时最小化它）
-  if (judgment.state === 'focus' && fw.pid) {
+  const raw = judge(fw, lastTab, effectiveCfg());
+  const j = applyIdle(raw, fw.idleMs, CFG);
+  lastJudgment = j;
+  trackExtension(j);
+
+  const proc = (fw.process || '').toLowerCase();
+  // 不要把「自己」当成目标窗口。
+  // 之前 focus-guard 自己的窗口被判成「非浏览器 → 专注」，于是 lastTargetPid
+  // 变成了自己的 pid；阻止时 Win32 就反复把焦点抢回自己身上，既没意义又干扰操作。
+  const isSelf = (fw.pid === process.pid);
+  if (j.state === 'focus' && fw.pid && !isSelf) {
     lastTargetPid = fw.pid;
-  } else if (judgment.state === 'distract' && fw.pid) {
+    // 记录「目标标签」：只有前台确实是浏览器时才更新
+    if (BROWSER_PROCESSES.has(proc) && lastTab && lastTab.tabId) {
+      lastTargetTabId = lastTab.tabId;
+    }
+  } else if (j.state === 'distract' && fw.pid) {
     lastDistractPid = fw.pid;
   }
 
-  if (session.active) {
-    const actions = session.tick(Date.now(), judgment);
-    for (const a of actions) {
-      await handleAction(a);
-    }
-  } else {
-    // 未开启 session：只打印判定，不做干预（D13 手动开关）
-  }
+  const acts = day.tick(Date.now(), j);
+  for (const a of acts) await handleAction(a);
 
-  // 控制台打印状态变化（调试用）
-  if (judgment.detail !== poll._last) {
+  if (j.detail !== poll._last) {
     const stamp = new Date().toLocaleTimeString('zh-CN');
-    const tag = session.active ? '' : '(未开启) ';
-    log(`[${stamp}] ${tag}${judgment.state === 'distract' ? '走神' : '专注'}  —  ${judgment.detail}`);
-    poll._last = judgment.detail;
+    const st = day.getStatus(Date.now());
+    const tag = st.onBreak ? '(休息中) ' : '';
+    log(`[${stamp}] ${tag}${j.state === 'distract' ? '走神' : '专注'}  —  ${j.detail}`);
+    poll._last = j.detail;
   }
 
-  // 专注中每轮刷新托盘状态行（走神时长动态显示）
-  if (session.active) { updateTray(); pushMainStatus(); }
+  if (st_onBreakChanged()) {
+    if (day.getStatus(Date.now()).onBreak) showBreakWin();
+    updateBreakWin();
+  }
+
+  // 只要判定还是走神，摩擦卡必须在屏幕上（不管用户按过什么键、换过什么页）
+  syncUrgeCard(j);
+
+  updateTray();
+  pushMainStatus();
 }
 
-// ---------- HTTP 接收扩展上报 ----------
-// 端口被占（上次没退干净）时自动往后试备用端口，避免「HTTP 启动失败→扩展连不上→没有提醒」
+let _wasOnBreak = false;
+function st_onBreakChanged() {
+  // 只有「显式休息」（点了继续休息 / 开始休息）才弹倒计时窗；
+  // 被动吸收额度时不打扰用户（V3-2）。
+  const b = day && day.current;
+  const cur = !!(b && b.state === 'rest');
+  if (cur !== _wasOnBreak) { _wasOnBreak = cur; return true; }
+  return false;
+}
+
+// ---------- HTTP（扩展上报 + 指令）----------
 function startServer() {
   const basePort = CFG.port || 17651;
-  const maxTry = 10;
   let attempt = 0;
 
   const tryListen = (port) => {
@@ -376,40 +1016,86 @@ function startServer() {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
       if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+
       if (req.url === '/ping' && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, name: 'focus-guard', active: session.active, ts: Date.now() }));
+        res.end(JSON.stringify({
+          ok: true, name: 'focus-guard', v: 2,
+          supervising: day ? day.supervising : false,
+          onBreak: day ? day.getStatus(Date.now()).onBreak : false,
+          // V4-5：暴露扩展连接状态，便于外部自检
+          lastReportAt: lastReportAt || 0,
+          extNoTab: !!extNoTabSince,
+          lastUrl: (lastTab && lastTab.url) ? lastTab.url : '',
+          ts: Date.now(),
+        }));
         return;
       }
-      if (req.url === '/report' && req.method === 'POST') {
+
+      if (req.url === '/command' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, cmd: nextCmd() }));
+        return;
+      }
+
+      if (req.url === '/ack' && req.method === 'POST') {
         let body = '';
         req.on('data', (c) => { body += c; });
         req.on('end', () => {
-          try { lastTab = JSON.parse(body); } catch (e) {}
+          try {
+            const j = JSON.parse(body);
+            if (j && j.id) acks.set(j.id, { ok: !!j.ok, err: j.err || '', at: Date.now() });
+          } catch (e) {}
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true }));
         });
         return;
       }
+
+      if (req.url === '/report' && req.method === 'POST') {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+          try {
+            const prev = lastTab;
+            lastTab = JSON.parse(body);
+            const now = Date.now();
+            const firstEver = !lastReportAt;
+            lastReportAt = now;
+            extNoTabSince = 0;   // 上报恢复 → 解除「扩展未连接」
+            // 第一次连上、或距上次记录超过 1 分钟才打一行，避免刷屏
+            if (firstEver || now - lastReportLogAt > 60000) {
+              lastReportLogAt = now;
+              log(`[EXT] 扩展上报：${lastTab && lastTab.url ? lastTab.url : '(无 url)'}`);
+            }
+            // 标签页变化 → 立刻判一次，不等下一个轮询周期
+            if (!prev || prev.url !== lastTab.url || prev.tabId !== lastTab.tabId) {
+              schedulePoll(0);
+            }
+          } catch (e) {}
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          // 顺路把待执行指令带回去
+          res.end(JSON.stringify({ ok: true, cmd: nextCmd() }));
+        });
+        return;
+      }
+
       res.writeHead(404); res.end();
     });
 
     server.on('error', (e) => {
-      if (e.code === 'EADDRINUSE' && attempt < maxTry - 1) {
+      if (e.code === 'EADDRINUSE' && attempt < 9) {
         attempt++;
-        log(`[HTTP] 端口 ${port} 被占用（可能有旧实例未退出），尝试 ${basePort + attempt}...`);
+        log(`[HTTP] 端口 ${port} 被占用，尝试 ${basePort + attempt}...`);
         tryListen(basePort + attempt);
       } else {
-        log(`[HTTP] 启动失败: ${e.message}（若 EADDRINUSE，请先结束旧的 Focus Guard 进程）`);
+        log(`[HTTP] 启动失败：${e.message}`);
       }
     });
 
     server.listen(port, '127.0.0.1', () => {
       activePort = port;
-      log(`[HTTP] http://127.0.0.1:${port}（扩展需连此端口）`);
-      if (port !== basePort) {
-        log(`[HTTP] ⚠ 注意：端口已从默认 ${basePort} 变为 ${port}，扩展会自动扫描发现。`);
-      }
+      log(`[HTTP] http://127.0.0.1:${port}（扩展会自动扫描发现）`);
     });
   };
 
@@ -424,130 +1110,552 @@ function createTray() {
   tray.setToolTip('Focus Guard');
   updateTray();
 }
+
 function fmtMs(ms) {
   const s = Math.floor((ms || 0) / 1000);
   return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 }
 
 function updateTray() {
-  if (!tray) return;
-  const active = session.active;
-  const st = session.getStatus ? session.getStatus() : { isDistracting: false };
-  // 动态状态行：专注中/走神中(时长)/未开启
-  const statusLabel = !active
-    ? '○ 未开启'
-    : (st.isDistracting ? `● 走神中 ${fmtMs(st.distractMs)} @ ${st.currentSite || '?'}` : '● 专注中');
+  if (!tray || !day) return;
+  const st = day.getStatus(Date.now());
+  let statusLabel;
+  if (!st.supervising) statusLabel = '○ 已收工（监督关闭）';
+  else if (st.onBreak) statusLabel = `☕ 休息中 ${fmtMs(st.breakLeftMs)}`;
+  else if (st.block && st.block.isDistracting) statusLabel = `● 走神中 ${fmtMs(st.block.distractMs)} @ ${st.block.currentSite || '?'}`;
+  else if (st.block) statusLabel = `● 专注中 ${fmtMs(st.block.focusMs)} · 额度 ${Math.floor(st.creditLeftMs / 60000)}m`;
+  else statusLabel = '○ 待声明块';
+
+  // V4-5：扩展没连上时，托盘第一眼就要看出来「监督是失效的」
+  if (extNoTabSince) statusLabel = `⚠ 扩展未连接 · ${statusLabel}`;
+
   const wlItems = CFG.targetSites && CFG.targetSites.length
     ? [
         { label: '── 白名单 ──', enabled: false },
-        ...CFG.targetSites.map((s) => ({
-          label: `移除 ${s}`,
-          click: () => unwhitelistSite(s),
-        })),
+        ...CFG.targetSites.map((s) => ({ label: `移除 ${s}`, click: () => unwhitelistSite(s) })),
         { type: 'separator' },
       ]
     : [{ label: '白名单为空（浏览器网页默认全判走神）', enabled: false }, { type: 'separator' }];
+
+  const blockItems = [];
+  if (st.supervising) {
+    if (st.onBreak) {
+      blockItems.push({ label: '提前结束休息', click: () => endRestNow() });
+    } else if (st.block) {
+      blockItems.push({
+        label: st.block.canSettle ? '结束这一块（结算）' : '结束这一块（未到最小时长）…',
+        click: () => settleCurrent('manual'),
+      });
+    } else {
+      blockItems.push({ label: '开始一个块…', click: () => promptStartBlock() });
+    }
+    if (!st.onBreak && st.creditLeftMs > 0) {
+      blockItems.push({
+        label: `开始休息（还剩 ${Math.floor(st.creditLeftMs / 60000)} 分钟）`,
+        click: () => startRest(),
+      });
+    }
+    blockItems.push({ type: 'separator' });
+    blockItems.push({ label: '静默 15 分钟…', click: () => promptSilence() });
+    blockItems.push({ label: '收工（暂停监督）…', click: () => requestDayEnd() });
+  } else {
+    blockItems.push({ label: '重新开始监督', click: () => resumeDay() });
+  }
 
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: statusLabel, enabled: false },
     { label: '显示主界面', click: () => createMainWin() },
     { type: 'separator' },
-    { label: '把当前标签页加入白名单', click: () => whitelistCurrentSite() },
+    ...blockItems,
+    { type: 'separator' },
+    {
+      label: (day && day.current && day.current.tempSites.length)
+        ? `本块已临时放行：${day.current.tempSites.join(', ')}`
+        : '把当前标签页临时放行（本块有效）',
+      click: () => whitelistCurrentSite(),
+    },
     { label: '设置...', click: () => createSettingsWin() },
     { label: '历史...', click: () => createHistoryWin() },
-    active
-      ? { label: '结束专注（填理由）', click: () => requestEnd('tray') }
-      : { label: '开始专注', click: () => startSession() },
     { type: 'separator' },
     ...wlItems,
-    { label: '退出', click: () => app.quit() },
+    { label: '退出（需抄写确认）', click: () => requestQuit() },
   ]));
   tray.setToolTip(statusLabel);
 }
 
-// ---------- IPC ----------
-ipcMain.on('reminder-ready', () => {});
-ipcMain.on('reminder-whitelist', () => {
-  // 提醒卡「这是工作，放行此站」
-  const ok = whitelistCurrentSite();
-  log(`[WL] 提醒卡一键放行：${ok ? '已加入白名单' : '失败（无有效网页）'}`);
+// ---------- 会话操作 ----------
+function startBlock(intent) {
+  if (!day) return { ok: false, reason: 'noDay' };
+  const r = day.beginBlock(Date.now(), intent || '');
+  if (r.ok) {
+    invalidateEffCfg();   // 新块：临时放行列表从空开始
+    // 记住这次的任务：下次开机自动开块时直接复用，省掉一次输入
+    const clean = String(intent || '').trim();
+    if (clean && CFG.lastIntent !== clean) {
+      CFG.lastIntent = clean;
+      saveConfig(cfgPath, CFG);
+    }
+    hideUrge();
+    hideReminder();
+    log(`[BLOCK] 开始：「${r.block.intent || '(空声明)'}」`);
+    updateTray();
+    pushMainStatus();
+  }
+  return r;
+}
+
+function promptStartBlock() {
+  // 复用摩擦卡：needIntent 模式，并预填上次的任务
+  showUrge({ needIntent: true, site: '', distractMs: 0, prefill: CFG.lastIntent || '' });
+}
+
+/**
+ * 结束当前块。
+ * V3-4：不到最小时长不许正常结束 —— 走摩擦流程（写理由 + 冷却 + 抄写）。
+ * @returns {object|null} summary 或 null（被拒 / 走摩擦）
+ */
+function settleCurrent(reason = 'manual', force = false, silent = false) {
+  if (!day || !day.current) return null;
+  const s = day.settleBlock(Date.now(), reason, force);
+  if (!s) {
+    const info = day.settleBlockInfo(Date.now());
+    if (info) {
+      log(`[BLOCK] 拒绝结束：已专注 ${Math.round(info.focusMs / 60000)} 分钟，未到最小时长 ${Math.round(info.minMs / 60000)} 分钟`);
+      startFriction({
+        kind: 'settle',
+        title: '这一块还不到最小时长',
+        desc: `已专注 ${Math.round(info.focusMs / 60000)} 分钟，最少要 ${Math.round(info.minMs / 60000)} 分钟。`
+          + `现在结束会作废这一块：不计入有效专注，休息额度一并释放。`,
+        phraseKey: 'end',
+        cooldownMs: CFG.endCooldownMs,
+      });
+    }
+    return null;
+  }
+  hideRestWin();
+  hideBreakWin();
+  invalidateEffCfg();   // 块结束：本块的临时放行一并失效
+  saveDay();
+  if (!silent) createSummaryWin(s, '块结算');
   updateTray();
+  pushMainStatus();
+  return s;
+}
+
+/** 进入休息（额度按墙钟消耗，期间完全不提醒） */
+function startRest() {
+  const r = day.startRest(Date.now());
+  if (r.ok) {
+    hideUrge();
+    hideReminder();
+    hideRestWin();
+    showBreakWin();
+    saveDay();
+    updateTray();
+    pushMainStatus();
+    log(`[REST] 进入休息，剩 ${Math.round(r.creditLeftMs / 60000)} 分钟`);
+  } else {
+    log(`[REST] 无法进入休息：${r.reason}`);
+  }
+  return r;
+}
+
+/** 提前结束休息：余额释放，不继承 */
+function endRestNow() {
+  const r = day.endRest(Date.now());
+  if (r) {
+    hideBreakWin();
+    log(`[REST] 提前结束休息，释放 ${Math.round((r.releasedMs || 0) / 60000)} 分钟`);
+    updateTray();
+    pushMainStatus();
+  }
+}
+
+function promptSilence() {
+  // 直接静默 + 记理由（复用摩擦窗不划算，静默本身无害）
+  day.silence(Date.now(), CFG.silenceMs, '托盘静默');
+  log(`[SILENCE] 静默 ${CFG.silenceMs / 60000} 分钟`);
+  updateTray();
+}
+
+// 收工（暂停监督）——V2-4：未开启是例外，需理由 + 冷却
+function requestDayEnd() {
+  if (!day || !day.supervising) return;
+  startFriction({
+    kind: 'dayEnd',
+    title: '确认收工？',
+    desc: '收工后监督会关闭，「未开启」会记进当日数据。这是让你看见自己在放弃什么。',
+    phraseKey: 'end',
+    cooldownMs: CFG.endCooldownMs,
+    askReason: true,
+  });
+}
+
+function doDayEnd(reason) {
+  const sum = day.end(Date.now(), reason || '(未填)');
+  saveDay();
+  log(`[DAY] 收工，理由：${reason || '(未填)'}`);
+  hideUrge();
+  hideReminder();
+  hideBreakWin();
+  createSummaryWin(sum, '当日小结');
+  updateTray();
+  pushMainStatus();
+}
+
+function resumeDay() {
+  day.resume(Date.now());
+  log('[DAY] 重新开始监督');
+  updateTray();
+  pushMainStatus();
+}
+
+function requestQuit() {
+  log('[QUIT] 收到退出请求，打开抄写确认窗');
+  startFriction({
+    kind: 'quit',
+    title: '确认关闭 Focus Guard？',
+    desc: '关闭程序后监督完全停止，休息额度清零。当天数据会保存。',
+    phraseKey: 'quit',
+    cooldownMs: CFG.endCooldownMs,
+  });
+}
+
+function doQuit() {
+  log('[QUIT] 抄写通过，开始退出');
+  try {
+    if (day) { day.end(Date.now(), '(关闭程序)'); saveDay(); }
+  } catch (e) {
+    // 收尾失败绝不能影响退出本身
+    log(`[QUIT] 退出前保存失败（不影响退出）：${e && e.message}`);
+  }
+  if (W.main) W.main._reallyQuit = true;
+  // 兜底：万一某个窗口的 close 钩子把 quit 卡住，3 秒后强制结束进程。
+  // 退出是用户明确要求的动作，不能被摩擦机制反过来锁死。
+  setTimeout(() => {
+    log('[QUIT] app.quit() 3 秒内未生效，强制结束进程');
+    app.exit(0);
+  }, 3000);
+  app.quit();
+}
+
+// ---------- IPC ----------
+// 渲染进程就绪握手：补投一次，兜住 did-finish-load 竞态
+ipcMain.on('urge-ready', () => { if (W.urge && !W.urge.isDestroyed()) markWinReady(W.urge); });
+ipcMain.on('reminder-ready', () => { if (W.reminder && !W.reminder.isDestroyed()) markWinReady(W.reminder); });
+ipcMain.on('break-ready', () => {
+  if (W.breakWin && !W.breakWin.isDestroyed()) markWinReady(W.breakWin);
+  updateBreakWin();
 });
-ipcMain.on('settings-save', (e, newCfg) => {
-  applyConfig(newCfg);
-  if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('settings-saved');
-});
-ipcMain.on('settings-close', () => {
-  if (settingsWin && !settingsWin.isDestroyed()) settingsWin.close();
-});
-ipcMain.on('history-close', () => {
-  if (historyWin && !historyWin.isDestroyed()) historyWin.close();
-});
-// ---------- 主控制界面 IPC ----------
-ipcMain.on('main-ready', () => { pushMainStatus(); });
-ipcMain.on('main-start', () => { startSession(); pushMainStatus(); });
-ipcMain.on('main-end', () => { requestEnd('main'); });
-ipcMain.on('main-settings', () => { createSettingsWin(); });
-ipcMain.on('main-history', () => { createHistoryWin(); });
-ipcMain.on('main-tray', () => { if (mainWin && !mainWin.isDestroyed()) mainWin.hide(); });
-ipcMain.on('main-quit', () => { if (mainWin) mainWin._reallyQuit = true; app.quit(); });
-ipcMain.on('reason-cancel', () => {
-  closeReasonWin();
-  // 返回继续专注：什么都不做，session 继续
-  log('[SESSION] 取消结束，继续专注');
-});
-ipcMain.on('reason-submit', (e, reason) => {
-  finishSession(reason);
-});
-ipcMain.on('summary-close', () => {
-  if (summaryWin && !summaryWin.isDestroyed()) summaryWin.close();
+ipcMain.on('confirm-ready', () => {
+  if (W.confirm && !W.confirm.isDestroyed()) markWinReady(W.confirm);
+  pushConfirmData();
 });
 
-// ---------- 单实例锁：二次启动唤起已有主窗口 ----------
+ipcMain.on('urge-submit', (e, d) => {
+  if (day && d && d.note) day.setUrge(d.note);
+});
+
+ipcMain.on('urge-back', async () => {
+  // 真的切回工作，而不是只把卡片关掉；切不回去就留着卡（下一拍 syncUrgeCard 会补）
+  const ok = await returnToWork();
+  log(`[URGE] 选择回去继续：${ok ? '已切回工作窗口/标签' : '没有可切的目标，卡片保持显示'}`);
+  if (ok) hideUrge();
+});
+
+ipcMain.on('urge-break', () => {
+  const r = startRest();
+  if (!r.ok) log(`[URGE] 进入休息被拒：${r.reason}`);
+});
+
+// 「就看一会儿」已取消：额度不够时本来就没有可花的东西，
+// 有额度时打开分心网页会被静默吸收，根本不会弹这张卡（V3-2）。
+ipcMain.on('urge-look', () => {
+  hideUrge();
+  log('[URGE] 用户选择继续（无额度可花）');
+});
+
+ipcMain.on('urge-start-block', (e, d) => {
+  const r = startBlock(d && d.intent);
+  if (!r.ok) log(`[URGE] 开始块失败：${r.reason}`);
+});
+
+ipcMain.on('urge-dayend', () => {
+  // 从摩擦卡「收工」：走同一套摩擦（写理由 + 冷却 + 抄写），不能一键关
+  hideUrge();
+  requestDayEnd();
+});
+
+ipcMain.on('break-end', () => endRestNow());
+
+// 休息中回到工作（V3-3）
+ipcMain.on('rest-work', () => {
+  hideRestWin();
+  const r = day.endRest(Date.now());
+  const released = r ? r.releasedMs : 0;
+  // 释放当前块，开新块；任务声明要重新问
+  settleCurrent('restToWork', true, true);
+  log(`[REST] 选择继续工作：释放剩余额度 ${Math.round(released / 60000)} 分钟，准备开新块`);
+  setTimeout(() => promptStartBlock(), 200);
+});
+
+ipcMain.on('rest-continue', () => {
+  hideRestWin();
+  const r = startRest();
+  if (!r.ok) log(`[REST] 继续休息失败：${r.reason}`);
+});
+
+ipcMain.on('confirm-ok', (e, d) => {
+  if (!friction) return;
+  const kind = friction.kind;
+  const reason = (d && d.reason) || '';
+  cancelFriction();
+  if (kind === 'dayEnd') doDayEnd(reason);
+  else if (kind === 'quit') doQuit();
+  else if (kind === 'settle') {
+    // 不到最小时长却坚持结束：块作废，额度释放（V3-4）
+    log('[BLOCK] 用户确认作废当前块（未到最小时长）');
+    settleCurrent('discarded', true);
+  }
+  else if (kind === 'config') {
+    const next = pendingConfig;
+    pendingConfig = null;
+    if (next) {
+      applyConfig(next);
+      log('[CONFIG] 降级已确认并生效');
+      // 让还开着的设置窗知道已经生效
+      if (W.settings && !W.settings.isDestroyed()) {
+        W.settings.webContents.send('settings-saved', { pending: false });
+      }
+    }
+  }
+});
+
+ipcMain.on('confirm-cancel', () => {
+  const kind = friction ? friction.kind : '';
+  cancelFriction();
+  pendingConfig = null;
+  log(`[FRICTION] 取消（${kind}）`);
+});
+
+ipcMain.on('reminder-whitelist', () => whitelistCurrentSite());
+ipcMain.on('urge-whitelist', (e, d) => {
+  const r = whitelistCurrentSite(d && d.note);
+  log(`[URGE] 「这是工作，放行此站」→ ${r.ok ? (r.scope === 'block' ? '本块临时放行' : '永久白名单') : r.reason}`);
+  // V4-5：失败必须回显到卡片上，否则用户只会觉得「按了没反应」
+  if (!r.ok && W.urge && !W.urge.isDestroyed()) {
+    W.urge.webContents.send('urge-result', { ok: false, msg: whitelistFailMsg(r.reason) });
+  }
+});
+
+function whitelistFailMsg(reason) {
+  if (reason === 'noTab') {
+    return lastReportAt
+      ? '扩展已断开，识别不到当前网页 —— 请先修好扩展再放行'
+      : '扩展从未连上，识别不到当前网页 —— 先在 edge://extensions 加载 extension 文件夹';
+  }
+  if (reason === 'noDomain') return '这个页面没有有效域名（可能是内部页），无法放行';
+  return `放行失败：${reason}`;
+}
+
+ipcMain.on('settings-save', (e, newCfg) => {
+  const changes = diffConfig(CFG, newCfg);
+  if (isWeakening(changes)) {
+    pendingConfig = newCfg;
+    startFriction({
+      kind: 'config',
+      title: '确认降低专注强度？',
+      desc: '下面这些改动会让程序更松。确认后需要抄写一句话才生效。',
+      phraseKey: 'config',
+      cooldownMs: CFG.configCooldownMs,
+      changes,
+    });
+    if (W.settings && !W.settings.isDestroyed()) {
+      W.settings.webContents.send('settings-saved', { pending: true });
+    }
+  } else {
+    applyConfig(newCfg);
+    if (W.settings && !W.settings.isDestroyed()) {
+      W.settings.webContents.send('settings-saved', { pending: false });
+    }
+  }
+});
+
+ipcMain.on('settings-close', () => {
+  if (W.settings && !W.settings.isDestroyed()) W.settings.close();
+});
+ipcMain.on('history-close', () => {
+  if (W.history && !W.history.isDestroyed()) W.history.close();
+});
+ipcMain.on('summary-close', () => {
+  if (W.summary && !W.summary.isDestroyed()) W.summary.close();
+});
+
+// 主界面
+ipcMain.on('main-ready', () => { pushMainStatus(); });
+ipcMain.on('main-start-block', () => { promptStartBlock(); });
+ipcMain.on('main-settle', () => { settleCurrent('manual'); });
+ipcMain.on('main-break', () => { startRest(); });
+ipcMain.on('main-break-end', () => { endRestNow(); });
+ipcMain.on('main-silence', () => { promptSilence(); });
+ipcMain.on('main-dayend', () => { requestDayEnd(); });
+ipcMain.on('main-resume', () => { resumeDay(); });
+ipcMain.on('main-settings', () => { createSettingsWin(); });
+ipcMain.on('main-history', () => { createHistoryWin(); });
+ipcMain.on('main-tray', () => { if (W.main && !W.main.isDestroyed()) W.main.hide(); });
+ipcMain.on('main-quit', () => { requestQuit(); });
+
+// ---------- 单实例锁 ----------
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
-  // 已有实例在跑：直接退出（该实例会收到 second-instance 并唤起主窗口）
   app.quit();
 } else {
   app.on('second-instance', () => {
-    // 用户双击桌面快捷方式再次启动 → 唤起主界面
-    if (mainWin && !mainWin.isDestroyed()) { mainWin.show(); mainWin.focus(); }
+    if (W.main && !W.main.isDestroyed()) { W.main.show(); W.main.focus(); }
     else createMainWin();
   });
 }
 
 // ---------- 生命周期 ----------
-app.whenReady().then(() => {
-  log('=== Focus Guard MVP ===');
+app.whenReady().then(async () => {
+  const t0 = Date.now();
+  // 启动耗时打点：慢的话直接看日志，哪一步吃了时间一目了然
+  const mark = (label) => log(`[BOOT] ${label} +${Date.now() - t0}ms`);
+
+  log('=== Focus Guard v2 ===');
   log(`[APP] Electron ${process.versions.electron}`);
 
-  // 加载用户配置（config.json，首次自动生成默认值）
   cfgPath = path.join(dataDir(), 'config.json');
-  CFG = loadConfig(cfgPath);
-  log(`[CONFIG] 已加载 config.json：提醒间隔=${CFG.remindIntervalMs}ms，阻止阈值=${CFG.blockAfterReminds}次/${Math.round(CFG.blockAfterMs / 1000)}s，锁屏=${CFG.lockEnabled ? '开' : '关'}，分心站=${CFG.distractSites.length}个`);
+  const loaded = loadConfig(cfgPath);
+  CFG = loaded.cfg;
+  mark('配置加载');
+  if (loaded.migrations.length) {
+    log(`[CONFIG] ⚙ 已迁移到 v${CFG.configVersion}：${loaded.migrations.join('；')}`);
+  } else {
+    log(`[CONFIG] v${CFG.configVersion}（无需迁移）`);
+  }
+  if (loaded.customized.length) {
+    log(`[CONFIG] 自定义项：${loaded.customized.join(', ')}`);
+  }
+  log(`[CONFIG] 块 ${CFG.blockMinMs / 60000}-${CFG.blockMaxMs / 60000}min（目标 ${CFG.blockTargetMs / 60000}），额度上限 ${CFG.creditsCapMs / 60000}min，宽限 ${CFG.urgeGraceMs / 1000}s`);
 
-  try { store = new Store(path.join(dataDir(), 'focus-guard.json')); log('[STORE] 数据文件就绪'); }
-  catch (e) { log(`[STORE] 初始化失败: ${e.message}`); store = new Store(':memory:'); }
+  try {
+    store = new Store(path.join(dataDir(), 'focus-guard.json'));
+    mark('存储就绪');
+    log('[STORE] 数据文件就绪');
+  } catch (e) {
+    log(`[STORE] 初始化失败：${e.message}`);
+    store = new Store(':memory:');
+  }
 
-  // 用配置初始化 session
-  session = new FocusSession(CFG);
+  day = new Day(CFG);
+  if (CFG.superviseOnBoot) {
+    day.start(Date.now());
+    log('[DAY] 常开监督已启动');
+  } else {
+    log('[DAY] 配置要求不常开，等待手动开始');
+  }
 
+  // argv[1] 在开发态是应用目录，可能是相对路径；注册表里必须用绝对路径
+  const appArg = process.argv[1] ? path.resolve(process.argv[1]) : '';
+  // V4-3：自启必须和 start.bat 用同一个 user-data-dir，否则两边读写的是两套数据
+  const devUserData = (!app.isPackaged && appArg) ? path.join(appArg, '.user-data') : '';
+  const userDataForCmd = (devUserData && fs.existsSync(devUserData))
+    ? devUserData
+    : app.getPath('userData');
+  autostartCmd = buildCommand(process.execPath, appArg, app.isPackaged, userDataForCmd);
+  log(`[AUTOSTART] 目标命令：${autostartCmd}`);
+
+  // V4-2：先把界面放出来，再在后台同步自启。
+  // 旧实现 `await syncAutostartIfNeeded()` 卡在这里，最多 3 次 PowerShell 冷启动，
+  // 开机时能让窗口晚出来 3~9 秒 —— 这就是「开机自启很慢」的全部原因。
   createTray();
   startServer();
-  createMainWin();   // 启动即显示主控制界面（双击后直接点开始）
+  createMainWin();
+  mark('界面已显示');
+
   pollTimer = setInterval(poll, POLL_MS);
-  log(`[POLL] 每 ${POLL_MS}ms 轮询。主界面或托盘「开始专注」启动监督。`);
+  saveTimer = setInterval(saveDay, SAVE_EVERY_MS);
+
+  log(`[POLL] 每 ${POLL_MS}ms 轮询`);
+
+  // V4-1：开机即开块。让「启动」= 「监督生效」，
+  // 不再存在「程序开着、但因为没有块所以实际上没在管」的中间态。
+  // 测试环境不自动开块，避免干扰用例（真实运行没有这个变量）
+  if (CFG.superviseOnBoot && CFG.autoStartBlock && process.env.FG_NO_BOOT_BLOCK !== '1') {
+    if (CFG.lastIntent) {
+      const r = startBlock(CFG.lastIntent);
+      if (r.ok) {
+        log(`[DAY] 开机自动开块（复用上次任务）：「${CFG.lastIntent}」`);
+        setTimeout(() => toast(`已用上次任务开块：${CFG.lastIntent}`, CFG.lastIntent), 2000);
+      }
+    } else {
+      log('[DAY] 没有上次任务，弹出声明卡');
+      setTimeout(() => promptStartBlock(), 600);
+    }
+  }
+
+  // 自启同步放最后且不 await：界面已经可见，这里慢一点也不影响体感
+  syncAutostartIfNeeded().then(() => mark('自启同步完成'));
+
   log('=== 就绪 ===');
 });
 
-app.on('window-all-closed', (e) => { /* 托盘常驻 */ });
+app.on('window-all-closed', () => { /* 托盘常驻 */ });
+
 app.on('before-quit', () => {
+  log('[QUIT] before-quit 触发，开始收尾');
   if (pollTimer) clearInterval(pollTimer);
-  // 若 session 进行中直接退出，尽力保存一条（无理由）
-  if (session && session.active) {
-    try { const s = session.end(Date.now(), '(直接退出未填理由)'); store.saveSession(s); } catch (e) {}
+  if (saveTimer) clearInterval(saveTimer);
+  if (cdTimer) clearInterval(cdTimer);
+  if (pollDebounce) clearTimeout(pollDebounce);
+  try { stopPsWorker(); } catch (e) {}   // 别留孤儿 PowerShell
+  if (day && day.supervising) {
+    try { day.end(Date.now(), '(直接退出未填理由)'); saveDay(); } catch (e) {}
   }
   if (store) store.close();
 });
 
-module.exports = { startSession, requestEnd, finishSession, poll };
+// 供无头集成测试（test/smoke.js）访问内部状态；正常运行时无人调用
+module.exports = {
+  startBlock, settleCurrent, startRest, endRestNow, poll,
+  _debug: {
+    getDay: () => day,
+    getCfg: () => CFG,
+    getPort: () => activePort,
+    getLastTab: () => lastTab,
+    setLastTab: (t) => { lastTab = t; },
+    getTargetTabId: () => lastTargetTabId,
+    setTargetTabId: (v) => { lastTargetTabId = v; },
+    setPids: (target, distract) => { lastTargetPid = target; lastDistractPid = distract; },
+    getFriction: () => friction,
+    getEffCfg: () => effectiveCfg(),
+    getWindows: () => W,
+    queueCmd: (cmd) => queueCommand(cmd),
+    tryActivateTab,
+    /** 用指定时间戳喂一次判定并跑完动作（无头测试用） */
+    feedJudgment: async (judgment, at) => {
+      const t = at || Date.now();
+      const acts = day.tick(t, judgment);
+      for (const a of acts) await handleAction(a);
+      syncUrgeCard(judgment);
+      return acts;
+    },
+    /**
+     * 开关真实轮询（无头测试用）。
+     * 测试会注入合成时间戳，而真实轮询每 400ms 用 Date.now() 打一次 tick，
+     * 两者交错会让「走神 streak」被意外重置 —— 表现为偶发失败。
+     */
+    setPolling: (on) => {
+      pollingEnabled = on;
+      if (on) {
+        if (!pollTimer) pollTimer = setInterval(poll, POLL_MS);
+      } else if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      return !!pollTimer;
+    },
+    saveDay,
+  },
+};

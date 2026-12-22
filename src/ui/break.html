@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
+      background: transparent; overflow: hidden; user-select: none;
+      display: flex; align-items: center; justify-content: center; height: 100vh;
+    }
+    #card {
+      width: calc(100% - 12px); padding: 14px 18px; border-radius: 16px;
+      background: linear-gradient(160deg, #064e3b 0%, #022c22 100%);
+      color: #fff; box-shadow: 0 12px 36px rgba(0,0,0,.55);
+      border-left: 5px solid #34d399; text-align: center;
+    }
+    h1 { font-size: 15px; margin: 0 0 6px; font-weight: 700; color: #a7f3d0; }
+    .time {
+      font-size: 38px; font-weight: 800; color: #34d399;
+      font-variant-numeric: tabular-nums; line-height: 1.05; margin: 2px 0 6px;
+    }
+    .meta { font-size: 12px; color: #6ee7b7; opacity: .8; margin-bottom: 10px; }
+    .btns { display: flex; gap: 8px; }
+    .btns button {
+      flex: 1; padding: 9px; border-radius: 10px; border: none;
+      font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    #btnEnd { background: #065f46; color: #d1fae5; }
+    #btnEnd:hover { background: #047857; }
+    .btns button:active { transform: scale(.96); }
+  </style>
+</head>
+<body>
+  <div id="card">
+    <h1>休息中 · 额度已花掉</h1>
+    <div class="time" id="left">5:00</div>
+    <div class="meta">到点自动回到专注态 · 剩余额度 <b id="credits">0</b> 分</div>
+    <div class="btns">
+      <button id="btnEnd">提前结束（余额不退）</button>
+    </div>
+  </div>
+  <script>
+    const { ipcRenderer } = require('electron');
+    function fmt(ms) {
+      const s = Math.max(0, Math.ceil(ms / 1000));
+      return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }
+    ipcRenderer.on('break-update', (e, d) => {
+      document.getElementById('left').textContent = fmt(d.leftMs || 0);
+      document.getElementById('credits').textContent = Math.floor((d.creditsMs || 0) / 60000);
+    });
+    document.getElementById('btnEnd').onclick = () => ipcRenderer.send('break-end');
+    ipcRenderer.send('break-ready');
+  </script>
+</body>
+</html>
