@@ -317,6 +317,67 @@ const BASE = () => `http://127.0.0.1:${D.getPort()}`;
   ok('⑤ 块结束后额度归零（V3-1 不继承）', day.getStatus(Date.now()).creditLeftMs === 0,
      `credit=${day.getStatus(Date.now()).creditLeftMs}`);
 
+  console.log('\n[V5-1：结束块 = 开始休息（用户实测场景）]');
+  {
+    // 用户实测：专注 45+ 分钟 → 点「结束这一块」→ 打开网页想休息 →
+    // 旧实现立刻被无块状态按住（8 秒内强制切走），而他看到的小结还写着「额度 14 分」。
+    const st1 = day.getStatus(Date.now());
+    ok('⑤ 结算后自动进入休息窗口（不再裸奔到无块状态）',
+       st1.onBreak === true && st1.restKind === 'window', JSON.stringify(st1));
+    ok('⑤ 休息时长 = 这一块挣到、还没花掉的额度',
+       Math.abs(st1.restTotalMs - day.blocks[0].creditLeftMs) < 1000,
+       `restTotalMs=${st1.restTotalMs} blockCreditLeft=${day.blocks[0].creditLeftMs}`);
+    ok('⑤ 休息时长在 9~12 分钟量级', st1.restTotalMs >= 9 * 60000 && st1.restTotalMs <= 12 * 60000,
+       `restTotalMs=${st1.restTotalMs}`);
+
+    // 窗口内打开分心网页：一条动作都不许有（不提醒、不阻止）
+    const t1 = Date.now() + 5000;
+    let acts = [];
+    for (let i = 1; i <= 6; i++) {
+      acts.push(...await D.feedJudgment({ state: 'distract', site: 'bilibili.com', away: false }, t1 + i * 1000));
+    }
+    ok('⑤ 休息窗口内刷分心网页完全没有动作（不提醒/不阻止）',
+       acts.length === 0, acts.map((a) => a.type).join(','));
+    const uw1 = D.getWindows().urge;
+    ok('⑤ 休息窗口内不弹摩擦卡', !uw1 || uw1.isVisible() !== true);
+
+    // 休息窗口里「开始一个块」的声明卡：自己点出来的，允许取消
+    send('main-start-block');
+    const uw2 = D.getWindows().urge;
+    uw2.webContents.emit('did-finish-load');
+    ok('⑤ 休息中能弹出声明卡', !!uw2 && uw2.isVisible() === true);
+    ok('⑤ 声明卡标了 declare（可取消）',
+       uw2._lastPush && uw2._lastPush.payload && uw2._lastPush.payload.declare === true,
+       JSON.stringify(uw2._lastPush && uw2._lastPush.payload));
+    send('urge-cancel');
+    ok('⑤ 声明卡可以取消', uw2.isVisible() === false);
+
+    // 把窗口拨到即将到点，验证「到点才提醒」
+    day.restUntil = Date.now() + 1000;
+    const restEndAt = day.restUntil;   // 下面这一拍会把 restUntil 清 0，先存下来
+    acts = await D.feedJudgment({ state: 'distract', site: 'bilibili.com', away: false }, restEndAt + 500);
+    ok('⑤ 休息窗口到点发 restOver', acts.some((a) => a.type === 'restOver'),
+       acts.map((a) => a.type).join(','));
+    ok('⑤ 到点这一拍仍然不提醒', !acts.some((a) => a.type === 'urge' || a.type === 'remind'),
+       acts.map((a) => a.type).join(','));
+
+    const tAfter = restEndAt + 2000;
+    acts = await D.feedJudgment({ state: 'distract', site: 'bilibili.com', away: false }, tAfter);
+    acts.push(...await D.feedJudgment({ state: 'distract', site: 'bilibili.com', away: false }, tAfter + 1000));
+    ok('⑤ 休息结束后才出现提醒', acts.some((a) => a.type === 'urge'),
+       acts.map((a) => a.type).join(','));
+    send('urge-cancel');
+    ok('⑤ 走神卡不能一键取消（V3-11 不变）', D.getWindows().urge.isVisible() === true);
+
+    // 回归宽限：到点后 60 秒内只提醒、不强制收走（人刚点开网页不该被立刻切走）
+    acts = await D.feedJudgment({ state: 'distract', site: 'bilibili.com', away: false }, tAfter + 20000);
+    ok('⑤ 休息结束后的宽限内不强制收走页面', !acts.some((a) => a.type === 'block'),
+       acts.map((a) => a.type).join(','));
+    acts = await D.feedJudgment({ state: 'distract', site: 'bilibili.com', away: false }, tAfter + 90000);
+    ok('⑤ 宽限过后恢复强制', acts.some((a) => a.type === 'block'),
+       acts.map((a) => a.type).join(','));
+  }
+
   console.log('\n[IPC：不到最小时长不能结束（V3-4）]');
   send('urge-start-block', { intent: '短块测试' });
   ok('⑤ 新块不继承上一块的临时放行', day.current.tempSites.length === 0,
@@ -337,8 +398,11 @@ const BASE = () => `http://127.0.0.1:${D.getPort()}`;
   console.log('\n[IPC：收工摩擦]');
   send('main-dayend');
   const f = D.getFriction();
-  ok('⑤ 收工触发摩擦', !!f && f.kind === 'dayEnd', JSON.stringify(f));
-  ok('收工摩擦带冷却', f && f.cooldownMs === D.getCfg().endCooldownMs);
+  // V5-2：今天已经结算过一个 45 分钟有效块 → 收工走「已达标」轻档：
+  // 免冷却、免抄写，只留一句为什么收工。
+  ok('⑤ 达标后收工走轻档（dayEndOk）', !!f && f.kind === 'dayEndOk', JSON.stringify(f));
+  ok('⑤ 达标后收工免冷却', f && f.cooldownMs === 0, `cooldown=${f && f.cooldownMs}`);
+  ok('⑤ 达标后收工免抄写', f && f.phraseKey === '', `phraseKey=${f && f.phraseKey}`);
   ok('收工摩擦要求填理由', f && f.askReason === true);
   ok('摩擦中监督仍在（未提前结束）', day.supervising === true);
   send('confirm-cancel');
@@ -378,7 +442,10 @@ const BASE = () => `http://127.0.0.1:${D.getPort()}`;
   {
     send('main-quit');
     const f1 = D.getFriction();
-    ok('⑤ 点退出会打开抄写确认窗', !!f1 && f1.kind === 'quit', JSON.stringify(f1 && f1.kind));
+    // V5-2：已达标 → 退出也不再 3 分钟 + 抄写
+    ok('⑤ 点退出会打开确认窗（已达标轻档）', !!f1 && f1.kind === 'quitOk', JSON.stringify(f1 && f1.kind));
+    ok('⑤ 达标后退出免冷却免抄写', !!f1 && f1.cooldownMs === 0 && f1.phraseKey === '',
+       JSON.stringify({ cd: f1 && f1.cooldownMs, phraseKey: f1 && f1.phraseKey }));
 
     const cw = D.getWindows().confirm;
     ok('⑤ 确认窗已创建', !!cw && !cw.isDestroyed());
@@ -386,7 +453,7 @@ const BASE = () => `http://127.0.0.1:${D.getPort()}`;
     send('confirm-ready');
     const sent = (cw._sent || []).filter((x) => x.ch === 'confirm-data');
     ok('⑤ 确认窗拿到了 quit 载荷',
-       sent.length > 0 && /关闭 Focus Guard/.test(sent[sent.length - 1].p.title),
+       sent.length > 0 && /确认退出/.test(sent[sent.length - 1].p.title),
        JSON.stringify(sent.map((x) => x.p && x.p.title)));
 
     // 竞态复现：取消后立刻再点退出，必须能重新打开窗口
@@ -395,7 +462,7 @@ const BASE = () => `http://127.0.0.1:${D.getPort()}`;
     send('main-quit');
     const cw2 = D.getWindows().confirm;
     ok('⑤ 取消后立刻再点退出能重新开窗',
-       !!cw2 && !cw2.isDestroyed() && D.getFriction().kind === 'quit');
+       !!cw2 && !cw2.isDestroyed() && D.getFriction().kind === 'quitOk');
 
     const before = electronStub.__quitCalls;
     send('confirm-ok', {});

@@ -84,6 +84,12 @@
       document.getElementById('phrase').textContent = expectPhrase;
       document.getElementById('reasonBox').style.display = d.askReason ? 'block' : 'none';
 
+      // V5-2：达标后的轻确认档位没有抄写环节 —— 直接把抄写区藏掉，
+      // 否则窗口里留一个空白的「照着上面抄一遍」会让人以为还要抄什么。
+      const copy = !!expectPhrase;
+      document.getElementById('phrase').style.display = copy ? 'block' : 'none';
+      document.getElementById('input').style.display = copy ? 'block' : 'none';
+
       const ul = document.getElementById('changes');
       ul.innerHTML = '';
       for (const c of (d.changes || [])) {
@@ -102,17 +108,20 @@
       const cd = document.getElementById('cd');
       const input = document.getElementById('input');
       const ok = document.getElementById('btnOk');
+      const copy = !!expectPhrase;
       if (leftMs > 0) {
         cd.textContent = fmtCd(leftMs);
         document.getElementById('cdLabel').textContent = '冷静时间，结束后才能继续';
-        input.disabled = true;
+        input.disabled = copy;
         ok.disabled = true;
       } else {
-        cd.textContent = '可以了';
-        document.getElementById('cdLabel').textContent = '把上面那句话抄一遍';
-        input.disabled = false;
+        cd.textContent = copy ? '可以了' : '已达标';
+        document.getElementById('cdLabel').textContent = copy
+          ? '把上面那句话抄一遍'
+          : '今天已经达标：不用冷却、不用抄写';
+        input.disabled = !copy;
         ok.disabled = false;
-        input.focus();
+        (copy ? input : document.getElementById('btnOk')).focus();
       }
     }
 
@@ -123,7 +132,7 @@
 
     document.getElementById('btnOk').onclick = () => {
       const v = document.getElementById('input').value;
-      if (norm(v) !== norm(expectPhrase)) {
+      if (expectPhrase && norm(v) !== norm(expectPhrase)) {
         document.getElementById('msg').textContent = '抄写不一致，请照原文再抄一遍';
         return;
       }

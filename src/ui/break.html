@@ -33,9 +33,9 @@
 </head>
 <body>
   <div id="card">
-    <h1>休息中 · 额度已花掉</h1>
+    <h1 id="title">休息中 · 额度已花掉</h1>
     <div class="time" id="left">5:00</div>
-    <div class="meta">到点自动回到专注态 · 剩余额度 <b id="credits">0</b> 分</div>
+    <div class="meta" id="meta">到点自动回到专注态 · 剩余额度 <b id="credits">0</b> 分</div>
     <div class="btns">
       <button id="btnEnd">提前结束（余额不退）</button>
     </div>
@@ -46,9 +46,22 @@
       const s = Math.max(0, Math.ceil(ms / 1000));
       return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
     }
+    // V5-1：两种休息
+    //   mode='window' 块间休息窗口（刚结算一个块，把挣到的休息真正花掉）
+    //   mode='block'  块内显式休息（点了「继续休息」）
     ipcRenderer.on('break-update', (e, d) => {
       document.getElementById('left').textContent = fmt(d.leftMs || 0);
-      document.getElementById('credits').textContent = Math.floor((d.creditsMs || 0) / 60000);
+      const totalMin = Math.round((d.totalMs || 0) / 60000);
+      const win = d.mode === 'window';
+      document.getElementById('title').textContent = win
+        ? '休息中 · 这一块挣到的'
+        : '休息中 · 额度已花掉';
+      document.getElementById('meta').innerHTML = win
+        ? '共 ' + totalMin + ' 分 · 到点会提醒你回来'
+        : '到点自动回到专注态 · 剩余额度 <b>' + Math.floor((d.creditsMs || 0) / 60000) + '</b> 分';
+      document.getElementById('btnEnd').textContent = win
+        ? '提前结束（剩余作废）'
+        : '提前结束（余额不退）';
     });
     document.getElementById('btnEnd').onclick = () => ipcRenderer.send('break-end');
     ipcRenderer.send('break-ready');

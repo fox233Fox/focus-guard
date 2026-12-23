@@ -1,7 +1,7 @@
 {
   "name": "focus-guard",
-  "version": "2.0.0",
-  "description": "Focus Guard —— 常开专注监督：块 + 休息额度 + 进入摩擦（Electron + Edge 扩展，白名单制）",
+  "version": "2.1.0",
+  "description": "Focus Guard —— 常开专注监督：块 + 休息额度 + 进入摩擦（Electron + Edge MV3 扩展，白名单制）",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
@@ -11,7 +11,10 @@
     "sim": "node tools/sim.js",
     "check:ui": "node tools/check-ui.js",
     "check:ext": "node tools/check-ext.js",
-    "check:config": "node tools/check-config.js"
+    "check:config": "node tools/check-config.js",
+    "verify:autostart": "node tools/verify-autostart.js",
+    "bench:detect": "node tools/bench-detect.js",
+    "bench:boot": "node tools/bench-boot.js"
   },
   "keywords": [
     "focus",
@@ -22,11 +25,19 @@
     "pomodoro",
     "browser-extension"
   ],
-  "devDependencies": {
-    "electron": "^33.0.0"
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fox233Fox/focus-guard.git"
+  },
+  "homepage": "https://github.com/fox233Fox/focus-guard#readme",
+  "bugs": {
+    "url": "https://github.com/fox233Fox/focus-guard/issues"
   },
   "license": "MIT",
   "engines": {
     "node": ">=18"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0"
   }
 }

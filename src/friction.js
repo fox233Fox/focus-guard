@@ -3,6 +3,7 @@
 // 三道摩擦：
 //   改配置：60 秒冷却 + 抄写固定话 + 降级确认（逐项列出你要改什么）
 //   结束/退出：3 分钟倒计时冷却 + 抄写「我确认放弃本次专注」
+//              （V5-2 分级：今天已经达标 → 冷却 0 + 免抄写，只留一句理由）
 //   首次走神宽限 2 秒（在 block.js 里）
 //
 // 设计原则：摩擦的目的不是拦住你，是让你在冲动时刻「看见自己正在做什么」。
@@ -14,6 +15,64 @@ const PHRASES = {
   quit: '我确认关闭专注监督',
   config: '我确认降低专注强度',
 };
+
+/**
+ * V5-2：收工 / 退出的摩擦分级。
+ *
+ * 用户实测原话：「关闭还是需要 3 分钟加抄写，这个应该是我没达到 25 分钟专注就关闭的
+ * 半提醒半惩罚性质的措施，而不是我专注了一天，最后我要关电脑了还得等 3 分钟加抄写」。
+ *
+ * 所以判据只有一条：**今天是否已经达标**（见 Day.workDoneToday）。
+ *   · 未达标 → 3 分钟冷却 + 抄写（拦住冲动关掉监督的人）
+ *   · 已达标 → 冷却 0 + 免抄写，只留「为什么现在收工」的一句话（记录仍在，代价归零）
+ *
+ * @param {'dayEnd'|'quit'} kind
+ * @param {boolean} workDone 今天是否已达标
+ * @param {object} [cfg] 需要 endCooldownMs
+ * @returns {{kind:string,title:string,desc:string,phraseKey:string,cooldownMs:number,askReason:boolean}}
+ */
+function closingSpec(kind, workDone, cfg) {
+  const cd = (cfg && typeof cfg.endCooldownMs === 'number') ? cfg.endCooldownMs : 3 * 60000;
+  const light = !!workDone;
+
+  if (kind === 'quit') {
+    return light
+      ? {
+          kind: 'quitOk',
+          title: '今天已经达标，确认退出？',
+          desc: '你已经完成过有效专注，退出不再需要冷却和抄写。当天数据会保存。',
+          phraseKey: '',
+          cooldownMs: 0,
+          askReason: false,
+        }
+      : {
+          kind: 'quit',
+          title: '确认关闭 Focus Guard？',
+          desc: '今天还没有达到 25 分钟有效专注。关闭程序后监督完全停止，休息额度清零。',
+          phraseKey: 'quit',
+          cooldownMs: cd,
+          askReason: false,
+        };
+  }
+
+  return light
+    ? {
+        kind: 'dayEndOk',
+        title: '今天已经达标，确认收工？',
+        desc: '收工后监督关闭。你已经完成过有效专注，这里不再冷却、不用抄写，只留一句为什么收工。',
+        phraseKey: '',
+        cooldownMs: 0,
+        askReason: true,
+      }
+    : {
+        kind: 'dayEnd',
+        title: '确认收工？',
+        desc: '今天还没有达到 25 分钟有效专注。收工后监督会关闭，「未开启」会记进当日数据。这是让你看见自己在放弃什么。',
+        phraseKey: 'end',
+        cooldownMs: cd,
+        askReason: true,
+      };
+}
 
 /**
  * 倒计时冷却。
@@ -168,4 +227,6 @@ function isWeakening(changes) {
   return (changes || []).some((c) => c.weakening);
 }
 
-module.exports = { Cooldown, PHRASES, verifyPhrase, normalize, diffConfig, isWeakening, fmtValue };
+module.exports = {
+  Cooldown, PHRASES, verifyPhrase, normalize, diffConfig, isWeakening, fmtValue, closingSpec,
+};

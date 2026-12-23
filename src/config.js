@@ -10,7 +10,7 @@ const DEFAULTS = {
   // 为什么需要：Object.assign(DEFAULTS, user) 意味着**已保存的旧值永远覆盖新默认值**，
   // 所以改默认值对老用户完全无效（用户实测「走神 30 秒才退出」就是这么来的：
   // 老配置里还留着 v1 的 blockAfterMs=90000 / blockAfterReminds=10）。
-  configVersion: 4,
+  configVersion: 5,
 
   // 主程序本地端口（扩展上报 URL 用）；被占用时程序会自动往后试几个
   port: 17651,
@@ -73,6 +73,9 @@ const DEFAULTS = {
   // V3-8：起征点与 blockMinMs 故意对齐 —— 「有效块」= 「有额度」，不留空窗
   restStartMs: 25 * 60000,     // 专注超过这么久才开始有休息额度
   creditsCapMs: 25 * 60000,    // 单块额度上限（≈ 一次 90 分钟块的全部所得）
+  // V5-1：结算一个块 = 开始休息（把挣到的休息真正发下去，见 Day.restUntil）。
+  // 休息窗口结束后的「回来」宽限：这段时间里照常提醒，但不会立刻强制收走页面。
+  restReturnGraceMs: 60000,
   // V2-19 非线性休息函数参数：break(T) = base + T^exp / div（分钟）
   breakFn: { base: 2, exp: 1.5, div: 37, minMin: 4, maxMin: 25 },
 
@@ -130,6 +133,10 @@ const MIGRATIONS = {
   // v4：新增「短时间来回切页面」相关键。新键由浅合并自动补默认值，
   // 这里不需要强制覆盖任何东西 —— 目的只是让文件被回写一次，用户能直接看到新键。
   4: () => {},
+
+  // v5：新增「休息窗口结束后的回归宽限」（restReturnGraceMs）。
+  // 同样不需要覆盖任何旧值，只是把新键写回文件里，方便用户自己调。
+  5: () => {},
 };
 
 /** 相对默认值被用户改过的键（日志排查用） */

@@ -17,6 +17,7 @@ const DEFAULTS = {
   restStartMs: 25 * 60000,
   urgeGraceMs: 500,
   silenceMs: 15 * 60000,
+  restReturnGraceMs: 60000,
 };
 
 class Day {
@@ -33,8 +34,22 @@ class Day {
     this.silenceUntil = 0;
     this.silenceReason = '';
 
+    // V5-1：块间休息窗口。结算一个块时，把它挣到的休息**真正发下去**。
+    // 旧实现里额度只活在块内，一结算就释放 —— 于是「结束这一块去休息」这个
+    // 最自然的动作，恰好把刚挣到的休息丢掉了，人还站在分心网页上就被无块
+    // 状态的升级阶梯按 8 秒强制收走。用户实测原话：「我结束一个专注时间想
+    // 打开一个网页休息，我还有 14 分钟休息时间，应该是能看的」。
+    this.restUntil = 0;
+    this.restMs = 0;
+    this.restStartedAt = 0;
+    this.restSource = '';
+
     this.nbDistractStart = 0;     // 无块时走神计时
     this.nbUrged = false;
+    // V5-1：休息窗口刚结束时给一段「回来」宽限。
+    // 提醒照常立刻出现（用户要的就是「到点才提醒」），但升级阶梯（强制收走）
+    // 要等这段宽限过去 —— 否则休息计时归零的那一秒，人可能刚点开网页就被切走。
+    this.nbHoldUntil = 0;
     this.nbEsc = new Escalation(this.cfg);
     this.log = [];
 
@@ -52,6 +67,10 @@ class Day {
       const s = this.current.settle(now, 'dayEnd');
       this._onSettled(now, s);
     }
+    this.restUntil = 0;
+    this.restMs = 0;
+    this.restStartedAt = 0;
+    this.restSource = '';
     this.supervising = false;
     this.endedAt = now;
     this.endReason = reason;
@@ -59,11 +78,75 @@ class Day {
     return this.getSummary(now);
   }
 
+  // ---------- 块间休息窗口（V5-1）----------
+
+  /** 休息窗口还剩多少毫秒 */
+  restWindowLeftMs(now) {
+    if (!this.restUntil) return 0;
+    return Math.max(0, this.restUntil - now);
+  }
+
+  /** 现在是否在休息窗口内（不判定、不提醒） */
+  inRestWindow(now) {
+    return !!this.restUntil && now < this.restUntil;
+  }
+
+  /**
+   * 开一个休息窗口。
+   * @param {number} now
+   * @param {number} ms 休息时长（通常 = 结算块时剩余额度）
+   * @param {string} [source] settle | manual
+   */
+  startRestWindow(now, ms, source = 'settle') {
+    if (!this.supervising) return { ok: false, reason: 'notSupervising' };
+    const use = Math.max(0, Math.round(Number(ms) || 0));
+    if (!use) return { ok: false, reason: 'noMs' };
+    this.restUntil = now + use;
+    this.restMs = use;
+    this.restStartedAt = now;
+    this.restSource = source;
+    this.log.push({ t: now, type: 'restWindowStart', ms: use, source });
+    return { ok: true, restMs: use, until: this.restUntil };
+  }
+
+  /** 提前结束休息窗口：余额作废（与块内额度同一套语义，绝不继承） */
+  endRestWindow(now) {
+    if (!this.restUntil) return null;
+    const left = this.restWindowLeftMs(now);
+    const total = this.restMs;
+    this.restUntil = 0;
+    this.restMs = 0;
+    this.restStartedAt = 0;
+    this.restSource = '';
+    this.log.push({ t: now, type: 'restWindowEnd', releasedMs: left, totalMs: total });
+    return { releasedMs: left, totalMs: total };
+  }
+
+  /**
+   * 今天算不算「已经干够活了」（V5-2）。
+   * 判据：① 已有任一有效块（minOk）；② 或当前块已过最小时长；③ 或当日累计专注 ≥ blockMinMs。
+   * 用途：收工 / 退出的摩擦分级 —— 达标的人不该再被 3 分钟 + 抄写拦住，
+   * 那套摩擦是给「还没到 25 分钟就想关」的人准备的半提醒半惩罚。
+   */
+  workDoneToday() {
+    if (this.current && this.current.isMinOk()) return true;
+    let focus = 0;
+    let anyOk = false;
+    for (const b of this.blocks) {
+      focus += (b.focusMs || 0);
+      if (b.minOk) anyOk = true;
+    }
+    if (anyOk) return true;
+    if (this.current) focus += this.current.focusMs;
+    return focus >= this.cfg.blockMinMs;
+  }
+
   beginBlock(now, intent = '') {
     if (!this.supervising) return { ok: false, reason: 'notSupervising' };
     if (this.current) return { ok: false, reason: 'blockRunning' };
     const b = new Block(this.cfg, { intent, now, id: this._nextBlockId++ });
     this.current = b;
+    this.nbHoldUntil = 0;   // 开新块 → 上一次「休息回来」的宽限作废
     this.log.push({ t: now, type: 'blockStart', id: b.id, intent: b.intent });
     return { ok: true, block: b };
   }
@@ -141,6 +224,21 @@ class Day {
       this.log.push({ t: now, type: 'silenceEnd' });
     }
 
+    // ---- 块间休息窗口（V5-1）：完全不判定，到点才提醒回来 ----
+    if (this.restUntil) {
+      if (now < this.restUntil) return acts;
+      const total = this.restMs;
+      this.restUntil = 0;
+      this.restMs = 0;
+      this.restStartedAt = 0;
+      this.restSource = '';
+      this.log.push({ t: now, type: 'restWindowEnd', releasedMs: 0, totalMs: total });
+      acts.push({ type: 'restOver', restMs: total });
+      const grace = this.cfg.restReturnGraceMs || 0;
+      if (grace > 0) this.nbHoldUntil = now + grace;
+      return acts;
+    }
+
     // ---- 有块：交给块层 ----
     if (this.current) {
       const inner = this.current.tick(now, judgment);
@@ -169,7 +267,12 @@ class Day {
       if (!this.nbUrged) {
         if (now - this.nbDistractStart >= this.cfg.urgeGraceMs) {
           this.nbUrged = true;
-          this.nbEsc.begin(now, site);
+          // 休息刚结束 → 阶梯起点往后挪（宽限内只提醒、不升级）
+          const hold = this.nbHoldUntil > now ? (this.nbHoldUntil - now) : 0;
+          this.nbHoldUntil = 0;
+          this.nbEsc.begin(now + hold, site);
+          this.nbEsc.lastRemindAt = now + hold;
+          this.nbEsc.lastBlockAt = now + hold;
           acts.push({
             type: 'urge', needIntent: true, site,
             distractMs: now - this.nbDistractStart,
@@ -183,6 +286,7 @@ class Day {
     } else if (this.nbDistractStart) {
       this.nbDistractStart = 0;
       this.nbUrged = false;
+      this.nbHoldUntil = 0;
       this.nbEsc.reset();
     }
     return acts;
@@ -193,6 +297,7 @@ class Day {
     this.current = null;
     this.nbDistractStart = 0;
     this.nbUrged = false;
+    this.nbHoldUntil = 0;
     this.nbEsc.reset();
     this.log.push({
       t: now, type: 'blockSettled', id: summary.id,
@@ -233,12 +338,20 @@ class Day {
     const t = now || Date.now();
     const b = this.current;
     const creditLeftMs = b ? b.creditLeftMs() : 0;
-    const onBreak = !!(b && (b.state === 'rest' || b.consumingRest));
+    const restLeftMs = this.restWindowLeftMs(t);
+    const onBlockRest = !!(b && (b.state === 'rest' || b.consumingRest));
+    const onBreak = onBlockRest || restLeftMs > 0;
+    const restKind = restLeftMs > 0 ? 'window' : (onBlockRest ? 'block' : '');
     return {
       supervising: this.supervising,
       dayStart: this.startedAt,
       onBreak,
-      breakLeftMs: onBreak ? creditLeftMs : 0,
+      breakLeftMs: restKind === 'window' ? restLeftMs : (restKind === 'block' ? creditLeftMs : 0),
+      restKind,
+      restLeftMs,
+      restTotalMs: this.restMs,
+      // V5-2：今天是否已达标（收工/退出的摩擦分级用）
+      workDone: this.workDoneToday(),
       creditLeftMs,
       creditTotalMs: b ? b.creditTotalMs() : 0,
       restStartMs: this.cfg.restStartMs,

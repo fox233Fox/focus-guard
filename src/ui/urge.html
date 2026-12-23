@@ -80,6 +80,7 @@
     </div>
     <div class="btns" id="btnsStart" style="display:none">
       <button id="btnStart">开始这个块</button>
+      <button id="btnCancel">算了</button>
       <button id="btnDayEnd">收工</button>
     </div>
     <div class="btns" id="btnsWl">
@@ -136,6 +137,9 @@
         document.getElementById('btnsBack').style.display = 'none';
         document.getElementById('btnsStart').style.display = 'flex';
         document.getElementById('btnsWl').style.display = 'none';
+        // V5-1：自己点「开始一个块」的卡片可以取消；
+        // 无块走神时的声明卡不给出口（那等于给一条「按一下就消失」的后门）。
+        document.getElementById('btnCancel').style.display = d.declare ? '' : 'none';
       } else {
         document.getElementById('title').textContent = '你想去哪里？';
         document.getElementById('intentBox').style.display = 'block';
@@ -189,6 +193,7 @@
       // 放弃监督要走「写理由 + 冷却 + 抄写」那套，不能一键关
       ipcRenderer.send('urge-dayend');
     };
+    document.getElementById('btnCancel').onclick = () => ipcRenderer.send('urge-cancel');
     document.getElementById('btnWhitelist').onclick = () => {
       // V4-4：只对本块生效，块结束自动失效；输入框里的那句话会记进块小结
       ipcRenderer.send('urge-whitelist', { note: noteValue() });

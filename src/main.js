@@ -18,7 +18,7 @@ const { Day } = require('./day');
 const { Store } = require('./store');
 const { focusWindowByPid, minimizeWindowsByPid, lockWorkstation } = require('./win32');
 const { loadConfig, saveConfig, CONFIG_VERSION } = require('./config');
-const { Cooldown, verifyPhrase, diffConfig, isWeakening, PHRASES } = require('./friction');
+const { Cooldown, verifyPhrase, diffConfig, isWeakening, PHRASES, closingSpec } = require('./friction');
 const { buildCommand, syncAutostart } = require('./autostart');
 const { stopWorker: stopPsWorker, getMode: getDetectMode } = require('./foreground');
 
@@ -172,12 +172,17 @@ function showUrge(action) {
   const st = day.getStatus(Date.now());
   const payload = {
     needIntent: !!action.needIntent,
+    // V5-1：区分「用户自己点开始一个块」（可取消）和「无块走神时的声明卡」（不可取消）
+    declare: action.mode === 'declare',
     site: action.site || '',
     distractMs: action.distractMs || 0,
     intent: st.block ? st.block.intent : '',
     creditsMs: st.creditsMs,
     prefill: action.prefill || '',
   };
+  // V5-1：这张卡有两种用途，生命周期规则完全不同（见 _urgeMode 注释）。
+  // 注意不能靠 needIntent 判断：无块走神时的压力卡也带 needIntent（要你先声明块）。
+  _urgeMode = action.mode === 'declare' ? 'declare' : 'distract';
   pushWhenReady(win, 'urge-data', payload);
   showCard(win);
   log(`[URGE] 弹出进入摩擦卡 site=${payload.site} needIntent=${payload.needIntent} intent="${payload.intent}"`);
@@ -190,6 +195,7 @@ function positionTopCenter(win) {
 }
 
 function hideUrge() {
+  _urgeMode = '';
   if (W.urge && !W.urge.isDestroyed() && W.urge.isVisible()) W.urge.hide();
 }
 
@@ -197,10 +203,24 @@ function hideUrge() {
 // 旧实现只在 urge 动作触发时弹一次；用户回车 / 换页面 / 自己关掉之后，
 // 只要还停在摸鱼页，卡片就再也不回来了 —— 等于提醒被用户自己按没了。
 let _lastUrgeKey = '';
+// V5-1：摩擦卡的两种用途
+//   'distract' → 走神压力卡：只要还在走神就一直在（V3-11）
+//   'declare'  → 「开始一个块」的声明卡：不是走神提醒，不能因为「当前前台是专注应用」
+//                就被下面这条规则收掉。否则在休息窗口里点「开始一个块」，卡片会在
+//                400ms 内被程序自己关掉，用户根本没机会写这一块要做什么。
+let _urgeMode = '';
 
 function syncUrgeCard(j) {
   if (!day || !day.supervising) { hideUrge(); return; }
   const st = day.getStatus(Date.now());
+
+  // 声明卡自己管自己：只有「新块真的开起来了」才收起
+  if (_urgeMode === 'declare') {
+    if (st.block) hideUrge();
+    return;
+  }
+
+  // V5-1：休息窗口 / 块内休息 / 静默期间，走神压力一律不出现
   if (st.onBreak || st.silenced) { hideUrge(); return; }
 
   const distracting = j && j.state === 'distract' && !j.away;
@@ -347,17 +367,38 @@ function createBreakWin() {
   return W.breakWin;
 }
 
+/** 休息倒计时窗的载荷（V5-1：块内额度休息 / 块间休息窗口两种模式） */
+function breakPayload(st) {
+  return {
+    leftMs: st.breakLeftMs,
+    creditsMs: st.creditsMs,
+    mode: st.restKind || 'block',
+    totalMs: st.restKind === 'window' ? st.restTotalMs : st.creditTotalMs,
+  };
+}
+
+// 倒计时窗每秒只需要一次刷新；但**必须**每秒刷一次 ——
+// 旧实现只在「进入/离开休息」那一次调用 updateBreakWin()，窗口里的数字
+// 永远停在刚弹出时的那一刻（用户看到的是一个不动的 14:00）。
+let _lastBreakSec = -1;
+
 function showBreakWin() {
   const win = createBreakWin();
   const st = day.getStatus(Date.now());
-  pushWhenReady(win, 'break-update', { leftMs: st.breakLeftMs, creditsMs: st.creditsMs });
+  const p = breakPayload(st);
+  _lastBreakSec = Math.ceil(p.leftMs / 1000);
+  pushWhenReady(win, 'break-update', p);
   if (win._pageReady && !win.isVisible()) win.showInactive();
 }
 
 function updateBreakWin() {
   if (!W.breakWin || W.breakWin.isDestroyed() || !W.breakWin.isVisible()) return;
   const st = day.getStatus(Date.now());
-  pushWhenReady(W.breakWin, 'break-update', { leftMs: st.breakLeftMs, creditsMs: st.creditsMs });
+  const p = breakPayload(st);
+  const sec = Math.ceil(p.leftMs / 1000);
+  if (sec === _lastBreakSec) return;
+  _lastBreakSec = sec;
+  pushWhenReady(W.breakWin, 'break-update', p);
 }
 
 function hideBreakWin() {
@@ -758,6 +799,19 @@ async function handleAction(a) {
       log(`[REST] 额度用完${a.exhausted ? '（耗尽）' : `（释放 ${Math.round((a.releasedMs || 0) / 60000)} 分钟）`}`);
       break;
 
+    // V5-1：块间休息窗口到点 → 提醒回来（这是「休息时间到了之后才提醒」的唯一入口）
+    case 'restOver': {
+      hideBreakWin();
+      _wasOnBreak = false;
+      const mins = Math.round((a.restMs || 0) / 60000);
+      log(`[REST] 休息结束（${mins} 分钟），恢复判定与提醒`);
+      toast(`休息结束（${mins} 分钟）。回来专注吧：点「开始一个块」写一句这一块要做什么。`,
+        CFG.lastIntent || '', 9000);
+      updateTray();
+      pushMainStatus();
+      break;
+    }
+
     case 'restPrompt':
       showRestPrompt(a);
       break;
@@ -787,14 +841,15 @@ async function handleAction(a) {
       invalidateEffCfg();   // 块结束（自动/超时）：临时放行失效
       saveDay();
       log(`[BLOCK] 结算：专注 ${(s.focusMs / 60000).toFixed(1)}min，额度 ${Math.round((s.creditTotalMs || 0) / 60000)}min（已释放 ${Math.round((s.creditLeftMs || 0) / 60000)}min）(${s.reason})`);
+      s.restHandedMs = handOverRest(s, s.reason);
       if (s.reason === 'manual') {
         createSummaryWin(s, '块结算');
       } else if (s.reason === 'max') {
         // 到最大时长：轻提示，不弹大窗
-        toast(
-          `这一块已满 ${Math.round(day.cfg.blockMaxMs / 60000)} 分钟，已结算，可用休息额度 ${Math.round((s.creditTotalMs || 0) / 60000)} 分钟`,
-          s.intent
-        );
+        toast(s.restHandedMs > 0
+          ? `这一块已满 ${Math.round(day.cfg.blockMaxMs / 60000)} 分钟，已结算：现在开始休息 ${Math.round(s.restHandedMs / 60000)} 分钟`
+          : `这一块已满 ${Math.round(day.cfg.blockMaxMs / 60000)} 分钟，已结算`,
+          s.intent);
       }
       updateTray();
       pushMainStatus();
@@ -984,9 +1039,13 @@ async function pollOnce() {
   }
 
   if (st_onBreakChanged()) {
+    // V5-1：休息窗口 / 块内休息两种模式都要能开、也能关
     if (day.getStatus(Date.now()).onBreak) showBreakWin();
-    updateBreakWin();
+    else hideBreakWin();
   }
+  // 倒计时每秒刷新（updateBreakWin 内部按秒去重）——
+  // 旧实现只在「进入/离开休息」那一次调用，窗口里的数字永远停在弹出那一刻。
+  updateBreakWin();
 
   // 只要判定还是走神，摩擦卡必须在屏幕上（不管用户按过什么键、换过什么页）
   syncUrgeCard(j);
@@ -997,10 +1056,12 @@ async function pollOnce() {
 
 let _wasOnBreak = false;
 function st_onBreakChanged() {
-  // 只有「显式休息」（点了继续休息 / 开始休息）才弹倒计时窗；
+  // 只有「显式休息」才弹倒计时窗：
+  //   · 块内显式休息（V3-5）
+  //   · 块间休息窗口（V5-1，结算后自动进入）
   // 被动吸收额度时不打扰用户（V3-2）。
-  const b = day && day.current;
-  const cur = !!(b && b.state === 'rest');
+  const st = day && day.getStatus(Date.now());
+  const cur = !!(st && st.onBreak && (st.restKind === 'window' || (day.current && day.current.state === 'rest')));
   if (cur !== _wasOnBreak) { _wasOnBreak = cur; return true; }
   return false;
 }
@@ -1140,7 +1201,11 @@ function updateTray() {
   const blockItems = [];
   if (st.supervising) {
     if (st.onBreak) {
-      blockItems.push({ label: '提前结束休息', click: () => endRestNow() });
+      blockItems.push({ label: '提前结束休息（余额作废）', click: () => endRestNow() });
+      // V5-1：休息窗口里想直接开工 → 剩余休息作废，不偷偷留到下一块
+      if (st.restKind === 'window') {
+        blockItems.push({ label: '开始一个块（放弃剩余休息）…', click: () => promptStartBlock() });
+      }
     } else if (st.block) {
       blockItems.push({
         label: st.block.canSettle ? '结束这一块（结算）' : '结束这一块（未到最小时长）…',
@@ -1157,7 +1222,10 @@ function updateTray() {
     }
     blockItems.push({ type: 'separator' });
     blockItems.push({ label: '静默 15 分钟…', click: () => promptSilence() });
-    blockItems.push({ label: '收工（暂停监督）…', click: () => requestDayEnd() });
+    blockItems.push({
+      label: st.workDone ? '收工（今天已达标，免抄写）…' : '收工（未达标，需抄写）…',
+      click: () => requestDayEnd(),
+    });
   } else {
     blockItems.push({ label: '重新开始监督', click: () => resumeDay() });
   }
@@ -1178,7 +1246,7 @@ function updateTray() {
     { label: '历史...', click: () => createHistoryWin() },
     { type: 'separator' },
     ...wlItems,
-    { label: '退出（需抄写确认）', click: () => requestQuit() },
+    { label: st.workDone ? '退出（今天已达标，免抄写）' : '退出（需抄写确认）', click: () => requestQuit() },
   ]));
   tray.setToolTip(statusLabel);
 }
@@ -1188,6 +1256,14 @@ function startBlock(intent) {
   if (!day) return { ok: false, reason: 'noDay' };
   const r = day.beginBlock(Date.now(), intent || '');
   if (r.ok) {
+    // V5-1：休息窗口期间开新块 → 剩余休息作废（与块内额度同一套语义，绝不继承）
+    const rel = day.endRestWindow(Date.now());
+    if (rel && rel.releasedMs > 0) {
+      hideBreakWin();
+      log(`[REST] 开新块，剩余休息 ${Math.round(rel.releasedMs / 60000)} 分钟作废`);
+      toast(`新块已开始，剩余 ${Math.round(rel.releasedMs / 60000)} 分钟休息作废`,
+        String(intent || '').trim(), 5000);
+    }
     invalidateEffCfg();   // 新块：临时放行列表从空开始
     // 记住这次的任务：下次开机自动开块时直接复用，省掉一次输入
     const clean = String(intent || '').trim();
@@ -1206,7 +1282,10 @@ function startBlock(intent) {
 
 function promptStartBlock() {
   // 复用摩擦卡：needIntent 模式，并预填上次的任务
-  showUrge({ needIntent: true, site: '', distractMs: 0, prefill: CFG.lastIntent || '' });
+  showUrge({
+    needIntent: true, site: '', distractMs: 0,
+    prefill: CFG.lastIntent || '', mode: 'declare',
+  });
 }
 
 /**
@@ -1236,10 +1315,40 @@ function settleCurrent(reason = 'manual', force = false, silent = false) {
   hideBreakWin();
   invalidateEffCfg();   // 块结束：本块的临时放行一并失效
   saveDay();
+  // V5-1：结算 = 开始休息。把这一块挣到的休息真正发下去，
+  // 否则「结束这一块去休息」会把人直接丢进无块状态的升级阶梯里。
+  s.restHandedMs = handOverRest(s, reason);
   if (!silent) createSummaryWin(s, '块结算');
   updateTray();
   pushMainStatus();
   return s;
+}
+
+/**
+ * V5-1：把结算时挣到、还没花掉的休息转成「块间休息窗口」。
+ *
+ * 旧行为：额度随块一起被释放 —— 结算后既没有块（无块状态立即升级）、
+ * 也没有任何休息时间，用户看到「14 分钟休息额度」却一秒都不能用。
+ * 新行为：额度原封不动变成休息窗口，窗口内完全不判定、不提醒；
+ * 窗口结束才恢复提醒（用户要求「应该是 14 分钟到了之后才冒出来」）。
+ *
+ * 不发放的情形：作废块（discarded）、从休息回去工作（restToWork）、收工（dayEnd）。
+ * @returns {number} 实际发放的休息毫秒数（0 = 没发放）
+ */
+function handOverRest(s, reason) {
+  if (!day || !s) return 0;
+  if (reason === 'discarded' || reason === 'restToWork' || reason === 'dayEnd') return 0;
+  const ms = Math.max(0, Math.round(s.creditLeftMs || 0));
+  if (ms <= 0) return 0;
+  const r = day.startRestWindow(Date.now(), ms, 'settle');
+  if (!r.ok) return 0;
+  hideUrge();
+  hideReminder();
+  showBreakWin();
+  updateBreakWin();
+  log(`[REST] 结算 → 开始休息 ${Math.round(r.restMs / 60000)} 分钟`
+    + `（期间完全不判定、不提醒；到点才恢复）`);
+  return r.restMs;
 }
 
 /** 进入休息（额度按墙钟消耗，期间完全不提醒） */
@@ -1262,6 +1371,15 @@ function startRest() {
 
 /** 提前结束休息：余额释放，不继承 */
 function endRestNow() {
+  // V5-1：块间休息窗口
+  const rw = day.endRestWindow(Date.now());
+  if (rw) {
+    hideBreakWin();
+    log(`[REST] 提前结束休息，作废 ${Math.round((rw.releasedMs || 0) / 60000)} 分钟`);
+    updateTray();
+    pushMainStatus();
+    return rw;
+  }
   const r = day.endRest(Date.now());
   if (r) {
     hideBreakWin();
@@ -1281,14 +1399,12 @@ function promptSilence() {
 // 收工（暂停监督）——V2-4：未开启是例外，需理由 + 冷却
 function requestDayEnd() {
   if (!day || !day.supervising) return;
-  startFriction({
-    kind: 'dayEnd',
-    title: '确认收工？',
-    desc: '收工后监督会关闭，「未开启」会记进当日数据。这是让你看见自己在放弃什么。',
-    phraseKey: 'end',
-    cooldownMs: CFG.endCooldownMs,
-    askReason: true,
-  });
+  // V5-2：摩擦分级 —— 今天已达标就免冷却免抄写，只留一句理由。
+  // 3 分钟 + 抄写是给「还没到 25 分钟就想关」的人准备的半提醒半惩罚，
+  // 不该让干了一整天的人在关电脑前再受一次。
+  const done = day.workDoneToday();
+  startFriction(closingSpec('dayEnd', done, CFG));
+  log(`[FRICTION] 收工档位：${done ? '今天已达标 → 免冷却、免抄写' : '今天未达标 → 冷却 + 抄写'}`);
 }
 
 function doDayEnd(reason) {
@@ -1312,13 +1428,10 @@ function resumeDay() {
 
 function requestQuit() {
   log('[QUIT] 收到退出请求，打开抄写确认窗');
-  startFriction({
-    kind: 'quit',
-    title: '确认关闭 Focus Guard？',
-    desc: '关闭程序后监督完全停止，休息额度清零。当天数据会保存。',
-    phraseKey: 'quit',
-    cooldownMs: CFG.endCooldownMs,
-  });
+  // V5-2：同上 —— 达标后的退出不该再等 3 分钟抄写。
+  const done = day ? day.workDoneToday() : false;
+  startFriction(closingSpec('quit', done, CFG));
+  log(`[FRICTION] 退出档位：${done ? '今天已达标 → 免冷却、免抄写' : '今天未达标 → 冷却 + 抄写'}`);
 }
 
 function doQuit() {
@@ -1386,6 +1499,14 @@ ipcMain.on('urge-dayend', () => {
   requestDayEnd();
 });
 
+// V5-1：只有「用户自己点开始一个块」的声明卡可以取消；
+// 无块走神时的声明卡不许关（V3-11：没有「按一下就消失」的路径）。
+ipcMain.on('urge-cancel', () => {
+  if (_urgeMode !== 'declare') return;
+  hideUrge();
+  log('[URGE] 取消声明块（卡片收起）');
+});
+
 ipcMain.on('break-end', () => endRestNow());
 
 // 休息中回到工作（V3-3）
@@ -1410,8 +1531,8 @@ ipcMain.on('confirm-ok', (e, d) => {
   const kind = friction.kind;
   const reason = (d && d.reason) || '';
   cancelFriction();
-  if (kind === 'dayEnd') doDayEnd(reason);
-  else if (kind === 'quit') doQuit();
+  if (kind === 'dayEnd' || kind === 'dayEndOk') doDayEnd(reason);
+  else if (kind === 'quit' || kind === 'quitOk') doQuit();
   else if (kind === 'settle') {
     // 不到最小时长却坚持结束：块作废，额度释放（V3-4）
     log('[BLOCK] 用户确认作废当前块（未到最小时长）');

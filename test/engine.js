@@ -770,6 +770,129 @@ console.log('\n[频繁切换页面 switching]');
   ok('抖动记录带站点', s.thrashEpisodes[0].sites.length > 0);
 }
 
+// ---------- V5-1：结算即休息（块间休息窗口） ----------
+console.log('\n[V5-1 结算即休息 / 块间休息窗口]');
+{
+  // 用户实测场景：专注约 58 分钟 → 结算 → 打开网页想休息 14 分钟。
+  // 旧实现：结算把额度一起释放，且没有块 → 立刻被无块升级阶梯按住。
+  // 新实现：结算把剩余额度变成休息窗口，窗口内一条提醒都不许有。
+  const d = new Day(dcfg);
+  let t = 1000;
+  d.start(t);
+  d.beginBlock(t, '写文档');
+  t = focusFor(d, t, 58);
+  const s = d.settleBlock(t, 'manual');
+  ok('58 分钟块结算仍带额度', !!s && s.creditLeftMs > 13 * 60000, `creditLeft=${s && s.creditLeftMs}`);
+
+  const r = d.startRestWindow(t, s.creditLeftMs, 'settle');
+  ok('结算后能开出休息窗口', r.ok === true, JSON.stringify(r));
+  const st = d.getStatus(t + 1000);
+  ok('休息窗口算作 onBreak', st.onBreak === true);
+  ok('休息窗口 restKind=window', st.restKind === 'window');
+  ok('休息窗口倒计时从额度开始',
+     Math.abs(st.breakLeftMs - s.creditLeftMs) < 2000, `left=${st.breakLeftMs}`);
+  ok('休息窗口时长≈14 分钟', Math.round(r.restMs / 60000) === 14, `实际=${Math.round(r.restMs / 60000)} 分钟`);
+
+  // 窗口内刷分心站：不提醒、不强制、不算走神
+  const inWin = distractFor(d, t, 13 * 60, 'bilibili.com');
+  t = inWin.t;
+  ok('休息窗口内打开分心网页完全无动作（不提醒不强制）',
+     inWin.acts.length === 0, inWin.acts.map((a) => a.type).join(','));
+
+  // 走完窗口：这一拍只发 restOver，仍然不提醒
+  const leftSec = Math.ceil(d.restWindowLeftMs(t) / 1000);
+  const edge = distractFor(d, t, leftSec, 'bilibili.com');
+  t = edge.t;
+  ok('休息窗口到点发 restOver', edge.acts.some((a) => a.type === 'restOver'),
+     edge.acts.map((a) => a.type).join(','));
+  ok('到点这一拍仍然不提醒', !edge.acts.some((a) => a.type === 'urge' || a.type === 'remind'),
+     edge.acts.map((a) => a.type).join(','));
+
+  // 窗口结束之后才恢复提醒（用户要求「14 分钟到了之后才冒出来」）
+  const after = distractFor(d, t, 20, 'bilibili.com');
+  t = after.t;
+  ok('休息结束后才恢复提醒', after.acts.some((a) => a.type === 'urge' || a.type === 'remind'),
+     after.acts.map((a) => a.type).join(','));
+  ok('休息结束后不再算休息', d.getStatus(t).onBreak === false);
+}
+
+{
+  // 休息窗口不继承：开新块 / 提前结束 / 收工都会清掉
+  const d = new Day(dcfg);
+  let t = 1000;
+  d.start(t);
+  d.startRestWindow(t, 14 * 60000, 'settle');
+  ok('休息窗口进行中', d.inRestWindow(t + 1000) === true);
+  const rel = d.endRestWindow(t + 1000);
+  ok('提前结束释放剩余休息', !!rel && rel.releasedMs > 13 * 60000, JSON.stringify(rel));
+  ok('释放后不再是休息窗口', d.inRestWindow(t + 2000) === false);
+  ok('释放后重复调用返回 null', d.endRestWindow(t + 3000) === null);
+
+  d.startRestWindow(t + 4000, 10 * 60000, 'settle');
+  const sum = d.end(t + 5000, '收工');
+  ok('收工清空休息窗口', d.inRestWindow(t + 6000) === false);
+  ok('收工小结照常产出', sum && sum.blockCount === 0);
+
+  const d2 = new Day(dcfg);
+  ok('未监督时不开休息窗口', d2.startRestWindow(1000, 60000).ok === false);
+  ok('零额度不开休息窗口', d.startRestWindow(t + 7000, 0).ok === false);
+}
+
+// ---------- V5-2：收工 / 退出的摩擦分级 ----------
+console.log('\n[V5-2 收工/退出摩擦分级]');
+{
+  const d = new Day(dcfg);
+  let t = 1000;
+  d.start(t);
+  ok('没有块 → 未达标', d.workDoneToday() === false);
+  d.beginBlock(t, '写文档');
+  t = focusFor(d, t, 10);
+  ok('块内 10 分钟 → 未达标', d.workDoneToday() === false);
+  t = focusFor(d, t, 15);
+  ok('块内 25 分钟 → 已达标', d.workDoneToday() === true);
+}
+{
+  const d = new Day(dcfg);
+  let t = 1000;
+  d.start(t);
+  d.beginBlock(t, '写文档');
+  t = focusFor(d, t, 30);
+  d.settleBlock(t, 'manual');
+  ok('结算过一个有效块 → 之后无块也算达标', d.workDoneToday() === true);
+}
+{
+  const d = new Day(dcfg);
+  let t = 1000;
+  d.start(t);
+  for (let i = 0; i < 3; i++) {
+    d.beginBlock(t, '短块' + i);
+    t = focusFor(d, t, 10);
+    d.settleBlock(t, 'discarded', true);
+  }
+  ok('三个 10 分钟短块（单块都不达标）累计 30 分钟 → 已达标', d.workDoneToday() === true);
+}
+{
+  const { closingSpec } = require('../src/friction');
+  const cfgF = { endCooldownMs: 180000 };
+
+  const full = closingSpec('dayEnd', false, cfgF);
+  ok('未达标：收工仍是 3 分钟冷却', full.cooldownMs === 180000, JSON.stringify(full));
+  ok('未达标：收工仍要抄写', full.phraseKey === 'end');
+  ok('未达标：收工 kind=dayEnd', full.kind === 'dayEnd');
+  ok('未达标：退出仍要抄写', closingSpec('quit', false, cfgF).phraseKey === 'quit');
+
+  const light = closingSpec('dayEnd', true, cfgF);
+  ok('已达标：收工免冷却', light.cooldownMs === 0);
+  ok('已达标：收工免抄写', light.phraseKey === '');
+  ok('已达标：收工仍记一句理由', light.askReason === true);
+  ok('已达标：收工 kind=dayEndOk', light.kind === 'dayEndOk');
+
+  const lq = closingSpec('quit', true, cfgF);
+  ok('已达标：退出免冷却', lq.cooldownMs === 0);
+  ok('已达标：退出免抄写', lq.phraseKey === '');
+  ok('已达标：退出 kind=quitOk', lq.kind === 'quitOk');
+}
+
 // ---------- 结果 ----------
 console.log(`\n${'='.repeat(40)}`);
 console.log(`引擎测试：${pass} 通过, ${fail} 失败`);

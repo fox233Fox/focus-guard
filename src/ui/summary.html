@@ -208,8 +208,14 @@
           : (sum.minOk ? '有效块 · 专注 ' + fmt(sum.focusMs) : '不足最小时长，不算有效块');
         document.getElementById('focus').textContent = fmt(sum.focusMs);
         document.getElementById('distract').textContent = fmt(sum.distractMs);
-        document.getElementById('earnLbl').textContent = '额度（已用 ' + fmtMin(sum.creditUsedMs || 0) + '）';
-        document.getElementById('earn').textContent = fmtMin(sum.creditTotalMs || 0);
+        // V5-1：结算时挣到的休息会立刻变成「块间休息窗口」，所以这里不再写
+        // 「额度（已用 0）」那种让人以为还能花的字样，而是说清它去哪儿了。
+        const handed = sum.restHandedMs || 0;
+        document.getElementById('earnLbl').textContent = discarded
+          ? '休息（作废）'
+          : (handed > 0 ? '已进入休息' : '休息（已用）');
+        document.getElementById('earn').textContent =
+          fmtMin(handed > 0 ? handed : (sum.creditTotalMs || 0));
         document.getElementById('epTitle').textContent =
           '冲动日志（' + (sum.episodes || []).length + ' 条）';
         renderEpisodes(sum.episodes);

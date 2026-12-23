@@ -118,7 +118,8 @@
 
   <div class="foot">
     不到最小时长结束需要冷却 + 抄写<br />
-    额度只在本块内有效，关块即释放
+    今天达标后，收工 / 退出不再冷却、不用抄写<br />
+    结算一个块 = 开始休息，休息期间完全不提醒
   </div>
 
   <script>
@@ -167,6 +168,15 @@
         value.textContent = '已收工';
         meta.textContent = '监督已关闭，当日数据已保存';
         btn.textContent = '重新开始监督';
+        btn.className = 'start';
+        btn.disabled = false;
+        intentBox.style.display = 'none';
+      } else if (d.restKind === 'window') {
+        // V5-1：块间休息窗口（刚结算一个块，挣到的休息正在花）
+        status.className = 'rest';
+        value.textContent = '休息中 ' + fmt(d.restLeftMs || 0);
+        meta.textContent = '块已结算 · 共 ' + mins(d.restTotalMs) + ' 分钟 · 到点会提醒你回来，期间完全不判定';
+        btn.textContent = '开始一个块（放弃剩余休息）';
         btn.className = 'start';
         btn.disabled = false;
         intentBox.style.display = 'none';
@@ -235,6 +245,11 @@
       br.textContent = canRest ? ('开始休息 ' + mins(creditLeft) + ' 分') : '开始休息';
       document.getElementById('btnSilence').disabled = !d.supervising || d.silenced;
       document.getElementById('btnDayEnd').disabled = !d.supervising;
+      // V5-2：把「现在收工要不要抄写」直接写在按钮上
+      document.getElementById('btnDayEnd').textContent =
+        d.workDone ? '收工（已达标，免抄写）' : '收工（未达标，需抄写）';
+      document.getElementById('btnQuit').textContent =
+        d.workDone ? '退出程序（免抄写）' : '退出程序（需抄写）';
     }
 
     ipcRenderer.on('main-status', (e, d) => render(d));
@@ -242,6 +257,7 @@
     document.getElementById('mainBtn').onclick = () => {
       if (!st) return;
       if (!st.supervising) ipcRenderer.send('main-resume');
+      else if (st.restKind === 'window') ipcRenderer.send('main-start-block');
       else if (st.block && st.block.state === 'rest') ipcRenderer.send('main-break-end');
       else if (st.block) ipcRenderer.send('main-settle');
       else ipcRenderer.send('main-start-block');
