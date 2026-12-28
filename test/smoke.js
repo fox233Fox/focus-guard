@@ -101,6 +101,7 @@ const electronStub = {
   screen: {
     getPrimaryDisplay: () => ({ workAreaSize: { width: 1920, height: 1080 } }),
   },
+  powerMonitor: { on: () => {} },
   shell: {},
 };
 
@@ -469,6 +470,49 @@ const BASE = () => `http://127.0.0.1:${D.getPort()}`;
     ok('⑤ 抄写通过后调用 app.quit', electronStub.__quitCalls === before + 1,
        `calls=${electronStub.__quitCalls}`);
     ok('⑤ 退出后摩擦状态已清理', D.getFriction() === null);
+  }
+
+  console.log('\n[V6 跨天 / 远程 / 键鼠活动开块]');
+  {
+    // 跨天：喂一个「两天后」的时间戳，旧日应保存、新日应开始
+    const future = Date.now() + 2 * 86400000;
+    const oldStarted = D.getDay().startedAt;
+    const rolled = D.rolloverDayIfNeeded(future);
+    ok('跨天触发', rolled === true);
+    const nd = D.getDay();
+    ok('新日已开始（supervising）', nd && nd.supervising === true);
+    ok('新日 startedAt 是日切点', nd.startedAt === D.dayBoundaryAt(future));
+    ok('旧日与新日不同', nd.startedAt !== oldStarted);
+    const saved2 = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+    ok('旧日已落盘（结束理由=跨天自动收工）',
+       saved2.days.some((d) => d.end_reason === '跨天自动收工'),
+       JSON.stringify(saved2.days.map((d) => d.end_reason)));
+
+    // 远程：进入 → 暂停；退出 → 保持暂停、记 remote 段
+    const t1 = Date.now();
+    D.setRemote(true, t1);
+    ok('远程中：remoteActive', D.getRemote().active === true);
+    ok('远程中：监督暂停', D.getDay().supervising === false);
+    ok('远程中：记了 remoteStartAt', D.getDay().remoteStartAt === t1);
+    D.setRemote(false, t1 + 5000);
+    ok('远程结束：remoteActive 清掉', D.getRemote().active === false);
+    ok('远程结束：保持暂停（不自动恢复）', D.getDay().supervising === false);
+    ok('远程结束：remote 段计入 day', D.getDay().remoteMs === 5000,
+       `remoteMs=${D.getDay().remoteMs}`);
+
+    // 键鼠活动触发开块：等待起点之后有输入才开
+    const t2 = Date.now();
+    D.getDay().resume(t2);
+    D.getCfg().lastIntent = 'smoke-auto';
+    D.setPendingAutoBlock(true, t2);
+    D.maybeAutoBlock({ idleMs: 60000 }, t2 + 1000);   // 输入在等待起点之前
+    ok('等待起点之前的输入不开块', !D.getDay().current);
+    D.maybeAutoBlock({ idleMs: 500 }, t2 + 2000);      // 之后有输入
+    ok('键鼠活动后自动开块', !!D.getDay().current && D.getDay().current.intent === 'smoke-auto');
+    ok('自动开块后清掉等待标记', D.getPendingAutoBlock().pending === false);
+    D.saveDay();
+    const saved3 = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+    ok('新日作为独立记录落盘', saved3.days.length === 2, `days=${saved3.days.length}`);
   }
 
   console.log(`\n${'='.repeat(46)}`);

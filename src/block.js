@@ -68,6 +68,9 @@ class Block {
     this.focusMs = 0;
     this.distractMs = 0;
     this.awayMs = 0;
+    // V6：远程会话（入站 RDP）期间冻结块内计时，单独记入 remoteMs
+    this.remoteMs = 0;
+    this.remoteStartAt = 0;
     this.episodes = [];       // {site, startAt, durationMs, urge, restMs}
     // V4-4：本块临时放行的站点（「这是工作，放行此站」）。
     // 只对这一块有效，块结束即失效 —— 避免一键把 B 站永久拉白，同时又不耽误
@@ -191,6 +194,45 @@ class Block {
 
   isMinOk() {
     return this.focusMs >= this.cfg.blockMinMs;
+  }
+
+  // ---------- V6：远程会话 / 时间跳跃 ----------
+
+  /** 远程会话开始：冻结块内计时（不把远程时间算进专注/走神/离开） */
+  beginRemote(now) {
+    if (this.done) return;
+    this.remoteStartAt = now;
+    if (this.distractStart) this._closeEpisode(now);
+    this.esc.reset();
+    this.lastTickAt = now;
+  }
+
+  /** 远程会话结束：累加远程时长，重新对齐计时基准（远程期间不计任何活动） */
+  endRemote(now) {
+    if (this.done) return;
+    if (this.remoteStartAt) {
+      this.remoteMs += Math.max(0, now - this.remoteStartAt);
+      this.remoteStartAt = 0;
+    }
+    this.lastTickAt = now;
+    if (this.away) this.awaySince = now;
+  }
+
+  /**
+   * 睡眠/挂起导致的时间跳跃：把内部时间戳整体平移，gap 不计入任何活动计时。
+   * @param {number} now
+   * @param {number} gap 需要跳过的毫秒数
+   */
+  shiftTime(now, gap) {
+    if (this.done || !(gap > 0)) return;
+    this.lastTickAt = now;
+    if (this.awaySince) this.awaySince += gap;
+    if (this.distractStart) {
+      this.distractStart += gap;
+      const ep = this.episodes[this.episodes.length - 1];
+      if (ep) ep.startAt += gap;
+    }
+    this.esc.reset();
   }
 
   /**
@@ -397,6 +439,8 @@ class Block {
       focusMs: this.focusMs,
       distractMs: this.distractMs,
       awayMs: this.awayMs,
+      remoteMs: this.remoteMs + (this.remoteStartAt
+        ? Math.max(0, end - this.remoteStartAt) : 0),
       episodes: this.episodes.slice(),
       urgeText: this.urgeText,
       tempSites: this.tempSites.slice(),

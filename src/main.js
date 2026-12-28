@@ -8,7 +8,7 @@
 //   · 阻止 stage1 优先让扩展精确切回目标标签（修 F2）
 //   · 结束/退出/改配置三道摩擦（V2-22）
 
-const { app, Tray, Menu, nativeImage, BrowserWindow, ipcMain, screen } = require('electron');
+const { app, Tray, Menu, nativeImage, BrowserWindow, ipcMain, screen, powerMonitor } = require('electron');
 const http = require('http');
 const path = require('path');
 const fs = require('fs');
@@ -19,13 +19,21 @@ const { Store } = require('./store');
 const { focusWindowByPid, minimizeWindowsByPid, lockWorkstation } = require('./win32');
 const { loadConfig, saveConfig, CONFIG_VERSION } = require('./config');
 const { Cooldown, verifyPhrase, diffConfig, isWeakening, PHRASES, closingSpec } = require('./friction');
-const { buildCommand, syncAutostart } = require('./autostart');
+const {
+  buildCommand, syncAutostart, buildTaskCommand, splitCommand, TASK_TIME,
+  setScheduledTask, getScheduledTask, hasAutoStartFlag,
+} = require('./autostart');
 const { stopWorker: stopPsWorker, getMode: getDetectMode } = require('./foreground');
+const { detectRemote, stopWorker: stopSessionWorker } = require('./session');
+const { dayKeyOf: clockDayKeyOf, dayBoundaryAt: clockDayBoundaryAt, shouldAutoBlock } = require('./clock');
 
 // 检测粒度：常驻 PowerShell 单次往返 6~20ms，400ms 轮询 CPU 占用约 2%，
 // 换来「切到分心站几乎立刻被抓到」。扩展上报事件还会额外触发一次立即轮询。
 const POLL_MS = 400;
 const SAVE_EVERY_MS = 60000;   // 定时落盘，崩溃也不丢当天数据
+
+// V7：计划任务（每天 00:05 / 登录 / 解锁）拉起时带 --auto-start → 只驻留托盘
+const AUTO_START = hasAutoStartFlag(process.argv) || process.env.FG_AUTO_START === '1';
 
 let activePort = 17651;
 let cfgPath = '';
@@ -50,6 +58,20 @@ let lastDistractPid = 0;
 let lastTargetTabId = 0;       // 最近一个专注标签 tabId（修 F2 用）
 let lastJudgment = { state: 'focus', away: false };
 let lastSavedAt = 0;
+
+// ---- V6：跨天 / 自动开块 / 远程会话 ----
+let pendingAutoBlock = false;   // 等待键鼠活动后自动开块
+let autoBlockWaitSince = 0;     // 等待起点：只有这之后的新输入才算「真的开始干活」
+let currentDayKey = '';         // 当前日层对应的本地日期
+let lastPollAt = 0;             // 上一次轮询时刻（检测时间跳跃）
+let frozenAt = 0;               // 系统挂起时刻（powerMonitor suspend）
+let remoteActive = false;       // 是否处于入站远程桌面会话中
+let remoteStartedAt = 0;
+let remotePaused = false;       // 远程结束后的暂停态（等用户手动重新开始）
+let remoteWasSupervising = false; // 远程开始前是否在监督（决定结束后是否显示暂停态）
+let remoteLastCheckAt = 0;      // 远程检测节流（2 秒一次）
+let remoteFailCount = 0;
+let remoteFailWarnedAt = 0;
 
 // 窗口句柄
 const W = {
@@ -561,14 +583,19 @@ function createHistoryWin() {
 }
 
 // ---------- 主控制界面 ----------
-function createMainWin() {
-  if (W.main && !W.main.isDestroyed()) { W.main.show(); W.main.focus(); return W.main; }
+function createMainWin(show = true) {
+  if (W.main && !W.main.isDestroyed()) {
+    if (show) { W.main.show(); W.main.focus(); }
+    return W.main;
+  }
   W.main = makeWin({ width: 460, height: 560 });
   W.main.loadFile(path.join(__dirname, 'ui', 'main.html'));
   W.main.once('ready-to-show', () => {
     pushMainStatus();
-    W.main.center();
-    W.main.show();
+    if (show) {
+      W.main.center();
+      W.main.show();
+    }
   });
   W.main.on('close', (e) => {
     if (!W.main._reallyQuit) { e.preventDefault(); W.main.hide(); }
@@ -580,6 +607,11 @@ function createMainWin() {
 function pushMainStatus() {
   if (!W.main || W.main.isDestroyed() || !day) return;
   const st = day.getStatus(Date.now());
+  st.remote = remoteActive;
+  st.remoteSince = remoteActive ? remoteStartedAt : 0;
+  st.remotePaused = remotePaused;
+  st.pendingAutoBlock = pendingAutoBlock;
+  st.autoBlockWaitSince = autoBlockWaitSince;
   // V4-5：把扩展连接状态一起给界面，没连上时必须显眼
   st.ext = {
     connected: !!lastReportAt,
@@ -598,6 +630,7 @@ function applyConfig(newCfg) {
   saveConfig(cfgPath, newCfg);
   invalidateEffCfg();
   if (day) day.reconfigure(newCfg);
+  if (!CFG.remotePause && remoteActive) endRemoteState(Date.now(), '设置关闭远程检测');
   syncAutostartIfNeeded();
   log('[CONFIG] 已保存并生效');
   updateTray();
@@ -606,14 +639,58 @@ function applyConfig(newCfg) {
 
 let autostartCmd = '';
 let autostartFailed = false;
+
+/** 期望的计划任务登记结果（与 getScheduledTask 的返回格式一致） */
+function expectedTaskLine(taskCmd) {
+  const { exe, args } = splitCommand(taskCmd);
+  return `ok|${exe}|${args}`;
+}
+
+/**
+ * V7：计划任务同步（每天 00:05 补跑 / 登录 / 解锁）。
+ * 用 config 里记的 autostartTaskApplied 走快速路径，避免每次启动都碰计划任务。
+ */
+async function syncTaskAutostart(want) {
+  if (process.env.FG_DISABLE_AUTOSTART === '1') return;
+  const taskCmd = buildTaskCommand(autostartCmd);
+  if (want && CFG.autostartTaskApplied === taskCmd) {
+    log('[AUTOSTART] 计划任务已是最新，跳过');
+    return;
+  }
+  if (!want && !CFG.autostartTaskApplied) {
+    log('[AUTOSTART] 计划任务未启用，跳过');
+    return;
+  }
+  try {
+    const ok = await setScheduledTask(want ? taskCmd : '');
+    if (want) {
+      const now = ok ? await getScheduledTask() : null;
+      const landed = now === expectedTaskLine(taskCmd);
+      if (landed) {
+        log(`[AUTOSTART] 已写入计划任务（每天 ${TASK_TIME} / 登录 / 解锁）`);
+      } else {
+        log(`[AUTOSTART] ⚠ 计划任务写入失败：${now || '读回为空'}（可能被权限或安全软件拦截）`);
+      }
+      CFG.autostartTaskApplied = landed ? taskCmd : '';
+    } else {
+      log(ok ? '[AUTOSTART] 已移除计划任务' : '[AUTOSTART] ⚠ 计划任务移除失败');
+      CFG.autostartTaskApplied = '';
+    }
+    saveConfig(cfgPath, CFG);
+  } catch (e) {
+    log(`[AUTOSTART] 计划任务同步失败：${e.message}`);
+  }
+}
+
 async function syncAutostartIfNeeded() {
   // 测试/CI 环境禁止碰注册表（写 Run 项是不可逆的机器状态变更）
   if (process.env.FG_DISABLE_AUTOSTART === '1') {
     log('[AUTOSTART] 已由 FG_DISABLE_AUTOSTART 禁用，跳过');
     return;
   }
+  const want = !!CFG.autostart;
+  // ---- 注册表 Run 项 ----
   try {
-    const want = !!CFG.autostart;
     // ---- V4-2 快速路径：正常开机 0 次 PowerShell 调用 ----
     // 旧实现每次启动都要「读注册表 → 不一致就写 → 再读确认」，最多 3 次 spawn，
     // 而开机时 PowerShell 冷启动每次 1~3 秒，全压在窗口显示之前。
@@ -621,32 +698,34 @@ async function syncAutostartIfNeeded() {
     if (want && CFG.autostartApplied === autostartCmd) {
       log('[AUTOSTART] 已是最新，跳过注册表读取');
       autostartFailed = false;
-      return;
-    }
-    if (!want && !CFG.autostartApplied) {
+    } else if (!want && !CFG.autostartApplied) {
       log('[AUTOSTART] 未启用，跳过注册表读取');
       autostartFailed = false;
-      return;
-    }
-
-    const r = await syncAutostart(autostartCmd, want);
-    if (r.changed) {
-      log(`[AUTOSTART] ${want ? '已写入注册表 Run 项' : '已移除'}`);
-    } else if (want && r.now !== autostartCmd) {
-      // 想开但没写成：最常见原因是权限/安全软件拦截，必须让用户看见
-      log('[AUTOSTART] ⚠ 写入失败：开机自启未生效（可能被权限或安全软件拦截）');
-      autostartFailed = true;
-      return;
     } else {
-      autostartFailed = false;
+      const r = await syncAutostart(autostartCmd, want);
+      if (r.changed) {
+        log(`[AUTOSTART] ${want ? '已写入注册表 Run 项' : '已移除'}`);
+      } else if (want && r.now !== autostartCmd) {
+        // 想开但没写成：最常见原因是权限/安全软件拦截，必须让用户看见
+        log('[AUTOSTART] ⚠ 写入失败：开机自启未生效（可能被权限或安全软件拦截）');
+        autostartFailed = true;
+      } else {
+        autostartFailed = false;
+      }
+      // 记下「实际落盘的命令」，下次开机直接走快速路径
+      const landed = want ? r.now : null;
+      CFG.autostartApplied = (landed === autostartCmd) ? autostartCmd : '';
+      saveConfig(cfgPath, CFG);
     }
-    // 记下「实际落盘的命令」，下次开机直接走快速路径
-    const landed = want ? r.now : null;
-    CFG.autostartApplied = (landed === autostartCmd) ? autostartCmd : '';
-    saveConfig(cfgPath, CFG);
   } catch (e) {
     log(`[AUTOSTART] 同步失败：${e.message}`);
     autostartFailed = true;
+  }
+  // ---- V7：计划任务（每天 00:05 / 登录 / 解锁） ----
+  try {
+    await syncTaskAutostart(want);
+  } catch (e) {
+    log(`[AUTOSTART] 计划任务同步失败：${e.message}`);
   }
 }
 
@@ -991,16 +1070,33 @@ async function poll() {
 }
 
 async function pollOnce() {
+  const now = Date.now();
+  // V6：先处理睡眠/挂起造成的时间跳跃，再检查跨天（顺序不能反）
+  handleTimeGap(now);
+  lastPollAt = now;
+  if (!day) return;
+  rolloverDayIfNeeded(now);
+  await checkRemote(now);
+  if (remoteActive) {
+    // 远程期间不判定、不计时：只刷新界面，等远程结束
+    updateTray();
+    pushMainStatus();
+    return;
+  }
+
   let fw = null;
   try { fw = await getForegroundWindow(); } catch (e) { /* 忽略 */ }
-  if (!fw || !day) {
+  if (!fw) {
     if (!fw) poll._misses = (poll._misses || 0) + 1;
     return;
   }
 
+  // V6：启动/跨天/唤醒后，等到「等待起点之后」的第一次键鼠输入才自动开块
+  maybeAutoBlock(fw, now);
+
   // 自己的窗口在前台：沿用上次判定，避免自己弹窗被当成「回到专注」
   if (isOwnWindowFocused()) {
-    const acts = day.tick(Date.now(), lastJudgment);
+    const acts = day.tick(now, lastJudgment);
     for (const a of acts) await handleAction(a);
     syncUrgeCard(lastJudgment);
     trackExtension(lastJudgment);
@@ -1027,7 +1123,7 @@ async function pollOnce() {
     lastDistractPid = fw.pid;
   }
 
-  const acts = day.tick(Date.now(), j);
+  const acts = day.tick(now, j);
   for (const a of acts) await handleAction(a);
 
   if (j.detail !== poll._last) {
@@ -1181,11 +1277,13 @@ function updateTray() {
   if (!tray || !day) return;
   const st = day.getStatus(Date.now());
   let statusLabel;
-  if (!st.supervising) statusLabel = '○ 已收工（监督关闭）';
+  if (remoteActive) statusLabel = '🛰 远程暂停中（不计专注）';
+  else if (remotePaused) statusLabel = '⏸ 远程已结束（等你重新开始）';
+  else if (!st.supervising) statusLabel = '○ 已收工（监督关闭）';
   else if (st.onBreak) statusLabel = `☕ 休息中 ${fmtMs(st.breakLeftMs)}`;
   else if (st.block && st.block.isDistracting) statusLabel = `● 走神中 ${fmtMs(st.block.distractMs)} @ ${st.block.currentSite || '?'}`;
   else if (st.block) statusLabel = `● 专注中 ${fmtMs(st.block.focusMs)} · 额度 ${Math.floor(st.creditLeftMs / 60000)}m`;
-  else statusLabel = '○ 待声明块';
+  else statusLabel = pendingAutoBlock ? '○ 等待键鼠活动后自动开块' : '○ 待声明块';
 
   // V4-5：扩展没连上时，托盘第一眼就要看出来「监督是失效的」
   if (extNoTabSince) statusLabel = `⚠ 扩展未连接 · ${statusLabel}`;
@@ -1251,11 +1349,163 @@ function updateTray() {
   tray.setToolTip(statusLabel);
 }
 
+// ---------- V6：跨天 / 自动开块 / 远程会话 ----------
+
+/** 当前本地日期 key（日切点见 CFG.dayBoundaryHour，默认 0 = 本地时间 00:00） */
+function dayKeyOf(now) {
+  return clockDayKeyOf(now, CFG.dayBoundaryHour);
+}
+
+/** 最近一次日切点的时间戳（旧日结束 / 新日开始用） */
+function dayBoundaryAt(now) {
+  return clockDayBoundaryAt(now, CFG.dayBoundaryHour);
+}
+
+/**
+ * 睡眠/挂起造成的时间跳跃：gap 不计入任何活动计时。
+ * 正常轮询间隔是 400ms，超过 60 秒的间隔一律视为挂起/时间跳变。
+ */
+function handleTimeGap(now) {
+  if (!day) return;
+  const base = frozenAt || lastPollAt;
+  if (!base) return;
+  const gap = now - base;
+  if (gap < 60000) return;
+  log(`[GAP] 检测到时间跳跃 ${Math.round(gap / 1000)} 秒，跳过这段计时`);
+  day.shiftTime(now, gap);
+  frozenAt = 0;
+  if (pendingAutoBlock) autoBlockWaitSince = now;
+}
+
+/**
+ * 跨天：自动结束旧日并保存历史，再开新日。
+ * 新日不自动开块（除非关掉了「检测到键鼠活动才开块」），等键鼠活动触发。
+ */
+function rolloverDayIfNeeded(now) {
+  const key = dayKeyOf(now);
+  if (!currentDayKey) { currentDayKey = key; return false; }
+  if (key === currentDayKey) return false;
+  const boundary = dayBoundaryAt(now);
+  try {
+    day.end(boundary, '跨天自动收工');
+    saveDay();
+  } catch (e) {
+    log(`[DAY] 跨天保存失败：${e && e.message}`);
+  }
+  log(`[DAY] 跨天：旧日已保存（${currentDayKey}），开始新的一天 ${key}`);
+  dayId = 0;
+  day = new Day(CFG);
+  currentDayKey = key;
+  if (CFG.superviseOnBoot && !remoteActive) day.start(boundary);
+  remotePaused = false;
+  pendingAutoBlock = !remoteActive && !!CFG.superviseOnBoot && !!CFG.autoStartBlock
+    && !!CFG.autoBlockRequireActivity && process.env.FG_NO_BOOT_BLOCK !== '1';
+  autoBlockWaitSince = now;
+  hideUrge();
+  hideReminder();
+  hideBreakWin();
+  hideRestWin();
+  updateTray();
+  pushMainStatus();
+  return true;
+}
+
+/** V6：入站远程桌面检测（节流 2 秒）。远程中暂停监督，时间记成 remote 段、不计专注 */
+async function checkRemote(now) {
+  if (!CFG.remotePause) {
+    if (remoteActive) endRemoteState(now, '设置已关闭远程检测');
+    return;
+  }
+  if (now - remoteLastCheckAt < 2000) return;
+  remoteLastCheckAt = now;
+  const rs = await detectRemote();
+  if (!rs) {
+    remoteFailCount++;
+    // 连续失败：退避 30 秒再试，别每 2 秒重启一次 PowerShell
+    if (remoteFailCount >= 3) remoteLastCheckAt = now + 30000;
+    if (remoteFailCount >= 3 && now - remoteFailWarnedAt > 10 * 60000) {
+      remoteFailWarnedAt = now;
+      log('[REMOTE] ⚠ WTS 会话检测不可用，远程检测暂时失效');
+      toast('远程会话检测不可用（WTS API 失败）：远程期间可能仍会计时', '', 8000);
+    }
+    return;
+  }
+  remoteFailCount = 0;
+  if (rs.remote && !remoteActive) beginRemoteState(now, rs);
+  else if (!rs.remote && remoteActive) endRemoteState(now, '远程会话结束');
+}
+
+function beginRemoteState(now, rs) {
+  remoteActive = true;
+  remotePaused = false;
+  remoteWasSupervising = !!day.supervising;
+  remoteStartedAt = now;
+  day.beginRemote(now);
+  if (day.supervising) day.pause(now, '远程会话');
+  pendingAutoBlock = false;
+  hideUrge();
+  hideReminder();
+  hideBreakWin();
+  hideRestWin();
+  const names = ((rs && rs.sessions) || [])
+    .filter((s) => s.state === 0).map((s) => s.name).join(', ');
+  log(`[REMOTE] 检测到入站远程会话（${names || 'RDP'}）：暂停监督，这段时间不计专注`);
+  toast('远程会话中：监督已暂停，这段时间不计专注', CFG.lastIntent || '', 6000);
+  updateTray();
+  pushMainStatus();
+}
+
+function endRemoteState(now, reason) {
+  if (!remoteActive) return;
+  remoteActive = false;
+  remotePaused = remoteWasSupervising;
+  remoteWasSupervising = false;
+  remoteStartedAt = 0;
+  const seg = day.endRemote(now);
+  if (seg) {
+    log(`[REMOTE] ${reason}：本次远程 ${Math.round(seg.durationMs / 60000)} 分钟（不计专注），保持暂停`);
+  } else {
+    log(`[REMOTE] ${reason}：保持暂停`);
+  }
+  toast('远程会话结束：监督保持暂停，点「重新开始监督」', '', 6000);
+  updateTray();
+  pushMainStatus();
+}
+
+/** V6：等待起点之后出现过键鼠输入 → 自动开块（复用上次任务，没有则弹声明卡） */
+function maybeAutoBlock(fw, now) {
+  if (!pendingAutoBlock || !day || !day.supervising || day.current) return;
+  const st = day.getStatus(now);
+  if (st.onBreak) return;
+  if (!fw) return;
+  const ready = shouldAutoBlock({
+    pending: pendingAutoBlock,
+    waitSince: autoBlockWaitSince,
+    now,
+    idleMs: fw.idleMs,
+    hasBlock: !!day.current,
+    onBreak: st.onBreak,
+  });
+  if (!ready) return;   // 还没有新的输入
+  pendingAutoBlock = false;
+  if (CFG.lastIntent) {
+    const r = startBlock(CFG.lastIntent);
+    if (r.ok) {
+      log(`[DAY] 检测到键鼠活动，自动开块（复用上次任务）：「${CFG.lastIntent}」`);
+      toast(`已用上次任务开块：${CFG.lastIntent}`, CFG.lastIntent, 4000);
+    }
+  } else {
+    log('[DAY] 检测到键鼠活动，但没有上次任务，弹出声明卡');
+    setTimeout(() => promptStartBlock(), 300);
+  }
+}
+
 // ---------- 会话操作 ----------
 function startBlock(intent) {
   if (!day) return { ok: false, reason: 'noDay' };
   const r = day.beginBlock(Date.now(), intent || '');
   if (r.ok) {
+    pendingAutoBlock = false;
     // V5-1：休息窗口期间开新块 → 剩余休息作废（与块内额度同一套语义，绝不继承）
     const rel = day.endRestWindow(Date.now());
     if (rel && rel.releasedMs > 0) {
@@ -1408,6 +1658,8 @@ function requestDayEnd() {
 }
 
 function doDayEnd(reason) {
+  pendingAutoBlock = false;
+  remotePaused = false;
   const sum = day.end(Date.now(), reason || '(未填)');
   saveDay();
   log(`[DAY] 收工，理由：${reason || '(未填)'}`);
@@ -1420,6 +1672,12 @@ function doDayEnd(reason) {
 }
 
 function resumeDay() {
+  if (remoteActive) {
+    toast('远程会话中，暂不能恢复监督', '', 4000);
+    return;
+  }
+  remotePaused = false;
+  pendingAutoBlock = false;
   day.resume(Date.now());
   log('[DAY] 重新开始监督');
   updateTray();
@@ -1631,20 +1889,28 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (W.main && !W.main.isDestroyed()) { W.main.show(); W.main.focus(); }
-    else createMainWin();
-  });
+app.on('second-instance', (event, argv) => {
+  // V7：计划任务/自启触发的静默启动（带 --auto-start）已有实例在跑时，
+  // 直接静默退出，不弹主窗口、不抢焦点。
+  if (hasAutoStartFlag(argv)) return;
+  if (W.main && !W.main.isDestroyed()) { W.main.show(); W.main.focus(); }
+  else createMainWin();
+});
 }
 
 // ---------- 生命周期 ----------
 app.whenReady().then(async () => {
+  // V7：没拿到单实例锁（已有实例在跑）→ 什么都不做，直接退出。
+  // 计划任务每天 00:05 触发时程序通常已经在跑，这一步避免第二个实例
+  // 重复创建托盘/窗口/服务器，也避免日志里出现两次启动记录。
+  if (!gotLock) return;
   const t0 = Date.now();
   // 启动耗时打点：慢的话直接看日志，哪一步吃了时间一目了然
   const mark = (label) => log(`[BOOT] ${label} +${Date.now() - t0}ms`);
 
   log('=== Focus Guard v2 ===');
   log(`[APP] Electron ${process.versions.electron}`);
+  if (AUTO_START) log('[BOOT] 静默启动（--auto-start）：只驻留托盘，不显示主窗口');
 
   cfgPath = path.join(dataDir(), 'config.json');
   const loaded = loadConfig(cfgPath);
@@ -1670,6 +1936,7 @@ app.whenReady().then(async () => {
   }
 
   day = new Day(CFG);
+  currentDayKey = dayKeyOf(Date.now());
   if (CFG.superviseOnBoot) {
     day.start(Date.now());
     log('[DAY] 常开监督已启动');
@@ -1692,28 +1959,73 @@ app.whenReady().then(async () => {
   // 开机时能让窗口晚出来 3~9 秒 —— 这就是「开机自启很慢」的全部原因。
   createTray();
   startServer();
-  createMainWin();
+  createMainWin(!AUTO_START);
   mark('界面已显示');
 
   pollTimer = setInterval(poll, POLL_MS);
   saveTimer = setInterval(saveDay, SAVE_EVERY_MS);
+  lastPollAt = Date.now();
 
   log(`[POLL] 每 ${POLL_MS}ms 轮询`);
 
-  // V4-1：开机即开块。让「启动」= 「监督生效」，
-  // 不再存在「程序开着、但因为没有块所以实际上没在管」的中间态。
+  // V4-1：开机即开块。V6：默认改为「检测到键鼠活动才开块」，
+  // 避免「刚开机还什么都没做，块就已经在计时」。
   // 测试环境不自动开块，避免干扰用例（真实运行没有这个变量）
   if (CFG.superviseOnBoot && CFG.autoStartBlock && process.env.FG_NO_BOOT_BLOCK !== '1') {
-    if (CFG.lastIntent) {
+    if (CFG.autoBlockRequireActivity) {
+      pendingAutoBlock = true;
+      autoBlockWaitSince = Date.now();
+      log('[DAY] 等待键鼠活动后自动开块（V6）');
+      if (!AUTO_START) {
+        setTimeout(() => {
+          if (pendingAutoBlock && day && day.supervising && !day.current) {
+            toast('动一下鼠标或键盘，就自动开始这一块', CFG.lastIntent || '', 6000);
+          }
+        }, 3000);
+      }
+    } else if (CFG.lastIntent) {
       const r = startBlock(CFG.lastIntent);
       if (r.ok) {
         log(`[DAY] 开机自动开块（复用上次任务）：「${CFG.lastIntent}」`);
-        setTimeout(() => toast(`已用上次任务开块：${CFG.lastIntent}`, CFG.lastIntent), 2000);
+        if (!AUTO_START) {
+          setTimeout(() => toast(`已用上次任务开块：${CFG.lastIntent}`, CFG.lastIntent), 2000);
+        }
       }
-    } else {
+    } else if (!AUTO_START) {
       log('[DAY] 没有上次任务，弹出声明卡');
       setTimeout(() => promptStartBlock(), 600);
+    } else {
+      log('[DAY] 静默启动，没有上次任务：不弹声明卡');
     }
+  }
+
+  // V6：睡眠/挂起 → 冻结计时；唤醒 → 跳过睡眠时间、检查跨天、等待键鼠活动
+  try {
+    powerMonitor.on('suspend', () => {
+      frozenAt = Date.now();
+      log('[POWER] 系统挂起，冻结计时');
+    });
+    powerMonitor.on('resume', () => {
+      const now = Date.now();
+      log('[POWER] 系统唤醒');
+      handleTimeGap(now);
+      lastPollAt = now;
+      rolloverDayIfNeeded(now);
+      if (!remoteActive && day && day.supervising && CFG.autoStartBlock
+          && CFG.autoBlockRequireActivity) {
+        pendingAutoBlock = true;
+        autoBlockWaitSince = now;
+        log('[DAY] 唤醒后等待键鼠活动开块');
+      }
+      updateTray();
+      pushMainStatus();
+    });
+    powerMonitor.on('unlock-screen', () => {
+      // 解锁动作本身不算「开始干活」：等待起点顺延到解锁时刻
+      if (pendingAutoBlock) autoBlockWaitSince = Date.now();
+    });
+  } catch (e) {
+    log(`[POWER] powerMonitor 不可用：${e && e.message}`);
   }
 
   // 自启同步放最后且不 await：界面已经可见，这里慢一点也不影响体感
@@ -1731,6 +2043,7 @@ app.on('before-quit', () => {
   if (cdTimer) clearInterval(cdTimer);
   if (pollDebounce) clearTimeout(pollDebounce);
   try { stopPsWorker(); } catch (e) {}   // 别留孤儿 PowerShell
+  try { stopSessionWorker(); } catch (e) {}
   if (day && day.supervising) {
     try { day.end(Date.now(), '(直接退出未填理由)'); saveDay(); } catch (e) {}
   }
@@ -1778,5 +2091,25 @@ module.exports = {
       return !!pollTimer;
     },
     saveDay,
+    getRemote: () => ({ active: remoteActive, startedAt: remoteStartedAt }),
+    getPendingAutoBlock: () => ({ pending: pendingAutoBlock, since: autoBlockWaitSince }),
+    getDayKey: () => currentDayKey,
+    dayKeyOf,
+    dayBoundaryAt,
+    rolloverDayIfNeeded,
+    maybeAutoBlock,
+    /** 测试用：模拟远程状态切换（不经过 WTS） */
+    setRemote: (on, at) => {
+      const t = at || Date.now();
+      if (on && !remoteActive) beginRemoteState(t, { sessions: [{ state: 0, name: 'RDP-Tcp#test' }] });
+      else if (!on && remoteActive) endRemoteState(t, '测试');
+      return remoteActive;
+    },
+    setPendingAutoBlock: (on, at) => {
+      pendingAutoBlock = !!on;
+      autoBlockWaitSince = at || Date.now();
+      return pendingAutoBlock;
+    },
+    isAutoStart: () => AUTO_START,
   },
 };

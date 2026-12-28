@@ -10,7 +10,7 @@ const DEFAULTS = {
   // 为什么需要：Object.assign(DEFAULTS, user) 意味着**已保存的旧值永远覆盖新默认值**，
   // 所以改默认值对老用户完全无效（用户实测「走神 30 秒才退出」就是这么来的：
   // 老配置里还留着 v1 的 blockAfterMs=90000 / blockAfterReminds=10）。
-  configVersion: 5,
+  configVersion: 7,
 
   // 主程序本地端口（扩展上报 URL 用）；被占用时程序会自动往后试几个
   port: 17651,
@@ -58,9 +58,17 @@ const DEFAULTS = {
   lastIntent: '',
   // V2-22 开机自启（注册表 HKCU Run 项）
   autostart: true,
+  // V6：日切点（0 = 本地时间 00:00 算新的一天）
+  dayBoundaryHour: 0,
+  // V6：启动/跨天/唤醒后，检测到键鼠活动才自动开块（关掉则立即开块）
+  autoBlockRequireActivity: true,
+  // V6：检测到入站远程桌面会话时暂停监督（远程期间不计专注）
+  remotePause: true,
   // 上次成功写入注册表 Run 项的命令行（V4-2：与期望值一致就跳过读取，
   // 正常开机 0 次 PowerShell 调用，只有命令真的变了才去改注册表）
   autostartApplied: '',
+  // V7：上次成功登记的计划任务命令（每天 00:05 补跑 / 登录 / 解锁）
+  autostartTaskApplied: '',
 
   // V2-7 / V2-8 块层
   blockTargetMs: 45 * 60000,   // 块目标时长（默认 45 分钟）
@@ -137,6 +145,13 @@ const MIGRATIONS = {
   // v5：新增「休息窗口结束后的回归宽限」（restReturnGraceMs）。
   // 同样不需要覆盖任何旧值，只是把新键写回文件里，方便用户自己调。
   5: () => {},
+
+  // v6：新增跨天/自动开块/远程检测相关键。新键由浅合并自动补默认值，
+  // 这里只把文件回写一次，让新键出现在 config.json 里。
+  6: () => {},
+
+  // v7：新增计划任务自动启动相关键。同样只回写文件，新键由浅合并补默认值。
+  7: () => {},
 };
 
 /** 相对默认值被用户改过的键（日志排查用） */

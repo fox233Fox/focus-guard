@@ -91,12 +91,22 @@
     <div><input type="checkbox" id="superviseOnBoot"></div>
   </div>
   <div class="row">
-    <div><label>开机自启</label><div class="hint">写注册表 Run 项，可在任务管理器禁用</div></div>
+    <div><label>开机自启</label><div class="hint">注册表 Run 项 + 计划任务：开机/登录/解锁自动启动，每天 00:05 补启（静默驻留托盘）</div></div>
     <div><input type="checkbox" id="autostart"></div>
   </div>
   <div class="row">
     <div><label>启动即开块</label><div class="hint">复用上次的任务，直接进入监督；关掉则只挂程序不开块</div></div>
     <div><input type="checkbox" id="autoStartBlock"></div>
+  </div>
+
+  <div class="section">跨天与远程<span class="note">第二天自动开始 + 远程桌面不计时</span></div>
+  <div class="row">
+    <div><label>检测到键鼠活动才开块</label><div class="hint">启动 / 跨天 / 唤醒后，等你真正开始操作才开块；关掉则立即开块</div></div>
+    <div><input type="checkbox" id="autoBlockRequireActivity"></div>
+  </div>
+  <div class="row">
+    <div><label>远程桌面时暂停</label><div class="hint">检测到入站 RDP 会话时暂停监督，这段时间记为 remote 段、不计专注</div></div>
+    <div><input type="checkbox" id="remotePause"></div>
   </div>
 
   <div class="section">摩擦<span class="note">不是拦住你，是让你看见自己在做什么</span></div>
@@ -221,6 +231,8 @@
       document.getElementById('superviseOnBoot').checked = !!c.superviseOnBoot;
       document.getElementById('autostart').checked = !!c.autostart;
       document.getElementById('autoStartBlock').checked = !!c.autoStartBlock;
+      document.getElementById('autoBlockRequireActivity').checked = !!c.autoBlockRequireActivity;
+      document.getElementById('remotePause').checked = !!c.remotePause;
       document.getElementById('urgeGraceSec').value = (c.urgeGraceMs || 0) / 1000;
       document.getElementById('silenceMin').value = c.silenceMs / M;
       document.getElementById('endCooldownMin').value = c.endCooldownMs / M;
@@ -253,6 +265,8 @@
       cfg.superviseOnBoot = document.getElementById('superviseOnBoot').checked;
       cfg.autostart = document.getElementById('autostart').checked;
       cfg.autoStartBlock = document.getElementById('autoStartBlock').checked;
+      cfg.autoBlockRequireActivity = document.getElementById('autoBlockRequireActivity').checked;
+      cfg.remotePause = document.getElementById('remotePause').checked;
       cfg.urgeGraceMs = n('urgeGraceSec', 2) * 1000;
       cfg.silenceMs = n('silenceMin', 15) * M;
       cfg.endCooldownMs = n('endCooldownMin', 3) * M;

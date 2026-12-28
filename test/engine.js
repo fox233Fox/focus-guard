@@ -893,6 +893,33 @@ console.log('\n[V5-2 收工/退出摩擦分级]');
   ok('已达标：退出 kind=quitOk', lq.kind === 'quitOk');
 }
 
+// ---------- V7：计划任务自动启动 ----------
+console.log('\n[V7 计划任务自动启动]');
+const { splitCommand, buildTaskCommand, buildTaskXml, hasAutoStartFlag, TASK_TIME } = require('../src/autostart');
+{
+  const cmd = '"C:\\Program Files\\Electron\\electron.exe" "D:\\my app" --no-sandbox --user-data-dir="D:\\my app\\.user-data"';
+  const s = splitCommand(cmd);
+  ok('splitCommand 拆出 exe', s.exe === 'C:\\Program Files\\Electron\\electron.exe', s.exe);
+  ok('splitCommand 保留参数', s.args.startsWith('"D:\\my app" --no-sandbox') && s.args.includes('--user-data-dir'), s.args);
+
+  const t = buildTaskCommand(cmd);
+  ok('计划任务命令带 --auto-start', t.endsWith(' --auto-start') && t.startsWith('"C:\\Program Files\\Electron\\electron.exe"'), t);
+  ok('计划任务命令保留原参数', t.includes('--no-sandbox') && t.includes('--user-data-dir'));
+
+  const x = buildTaskXml(t, new Date(2026, 11, 28, 10, 0, 0).getTime());
+  ok('XML 含每日 00:05 触发器', x.includes('<StartBoundary>2026-12-28T00:05:00</StartBoundary>'));
+  ok('XML 含登录触发器', x.includes('<LogonTrigger>'));
+  ok('XML 含解锁事件触发器', x.includes('TerminalServices-LocalSessionManager') && x.includes('EventID=25'));
+  ok('XML 含 StartWhenAvailable（错过补跑）', x.includes('<StartWhenAvailable>true</StartWhenAvailable>'));
+  ok('XML 含 exe 与参数', x.includes('C:\\Program Files\\Electron\\electron.exe') && x.includes('--auto-start'));
+  ok('XML 转义了 & 和 <', buildTaskXml('"C:\\a&b\\x.exe" --flag <x>').includes('C:\\a&amp;b\\x.exe'));
+  ok('TASK_TIME = 00:05', TASK_TIME === '00:05');
+
+  ok('hasAutoStartFlag 识别标记', hasAutoStartFlag(['electron.exe', 'app', '--auto-start']) === true);
+  ok('hasAutoStartFlag 无标记', hasAutoStartFlag(['electron.exe', 'app']) === false);
+  ok('hasAutoStartFlag 空参数', hasAutoStartFlag(null) === false);
+}
+
 // ---------- 结果 ----------
 console.log(`\n${'='.repeat(40)}`);
 console.log(`引擎测试：${pass} 通过, ${fail} 失败`);

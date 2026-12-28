@@ -163,10 +163,22 @@
       const b = d.block;
       bar.style.display = b && !d.onBreak ? 'block' : 'none';
 
-      if (!d.supervising) {
+      if (d.remote) {
+        // V6：入站远程桌面会话期间暂停监督，这段时间不计专注
         status.className = 'off';
-        value.textContent = '已收工';
-        meta.textContent = '监督已关闭，当日数据已保存';
+        value.textContent = '远程暂停中';
+        meta.textContent = '检测到入站远程桌面会话：这段时间不计专注、也不提醒。远程结束后监督保持暂停，点「重新开始监督」。';
+        btn.textContent = '远程中（监督已暂停）';
+        btn.className = 'start';
+        btn.disabled = true;
+        intentBox.style.display = 'none';
+        bar.style.display = 'none';
+      } else if (!d.supervising) {
+        status.className = 'off';
+        value.textContent = d.remotePaused ? '远程已结束（监督暂停）' : '已收工';
+        meta.textContent = d.remotePaused
+          ? '远程会话已结束：监督保持暂停。点「重新开始监督」再开始这一块。'
+          : '监督已关闭，当日数据已保存';
         btn.textContent = '重新开始监督';
         btn.className = 'start';
         btn.disabled = false;
@@ -228,9 +240,11 @@
         fill.style.background = canEnd ? '#34d399' : '#f59e0b';
       } else {
         status.className = 'idle';
-        value.textContent = '待声明块';
-        meta.textContent = '已开机 ' + fmt(Date.now() - d.dayStart)
-          + ' · 没声明块时只会逼你声明，不会把你切回任务、也不攒休息额度';
+        value.textContent = d.pendingAutoBlock ? '等待键鼠活动' : '待声明块';
+        meta.textContent = d.pendingAutoBlock
+          ? '动一下鼠标或键盘，就自动开始这一块（复用上次任务）；也可以直接点下面按钮'
+          : '已开机 ' + fmt(Date.now() - d.dayStart)
+            + ' · 没声明块时只会逼你声明，不会把你切回任务、也不攒休息额度';
         btn.textContent = '开始一个块';
         btn.className = 'start';
         btn.disabled = false;

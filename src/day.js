@@ -44,6 +44,11 @@ class Day {
     this.restStartedAt = 0;
     this.restSource = '';
 
+    // V6：远程会话（入站 RDP）期间不计专注，单独记为 remote 段
+    this.remoteMs = 0;
+    this.remoteSegments = [];
+    this.remoteStartAt = 0;
+
     this.nbDistractStart = 0;     // 无块时走神计时
     this.nbUrged = false;
     // V5-1：休息窗口刚结束时给一段「回来」宽限。
@@ -63,6 +68,7 @@ class Day {
   }
 
   end(now, reason = '') {
+    if (this.remoteStartAt) this.endRemote(now);
     if (this.current) {
       const s = this.current.settle(now, 'dayEnd');
       this._onSettled(now, s);
@@ -76,6 +82,49 @@ class Day {
     this.endReason = reason;
     this.log.push({ t: now, type: 'dayEnd', reason });
     return this.getSummary(now);
+  }
+
+  // ---------- V6：远程会话 / 时间跳跃 ----------
+
+  beginRemote(now) {
+    if (this.remoteStartAt) return { ok: false, reason: 'remoteRunning' };
+    this.remoteStartAt = now;
+    if (this.current) this.current.beginRemote(now);
+    this.nbDistractStart = 0;
+    this.nbUrged = false;
+    this.nbHoldUntil = 0;
+    this.nbEsc.reset();
+    this.log.push({ t: now, type: 'remoteStart' });
+    return { ok: true };
+  }
+
+  endRemote(now) {
+    if (!this.remoteStartAt) return null;
+    const seg = {
+      startAt: this.remoteStartAt,
+      endAt: now,
+      durationMs: Math.max(0, now - this.remoteStartAt),
+    };
+    this.remoteStartAt = 0;
+    this.remoteMs += seg.durationMs;
+    this.remoteSegments.push(seg);
+    if (this.current) this.current.endRemote(now);
+    this.nbDistractStart = 0;
+    this.nbUrged = false;
+    this.nbHoldUntil = 0;
+    this.nbEsc.reset();
+    this.log.push({ t: now, type: 'remoteEnd', durationMs: seg.durationMs });
+    return seg;
+  }
+
+  /** 睡眠/挂起导致的时间跳跃：gap 不计入任何活动计时（休息/静默按墙钟自然过期） */
+  shiftTime(now, gap) {
+    if (!(gap > 0)) return;
+    if (this.current) this.current.shiftTime(now, gap);
+    this.nbDistractStart = 0;
+    this.nbUrged = false;
+    this.nbHoldUntil = 0;
+    this.nbEsc.reset();
   }
 
   // ---------- 块间休息窗口（V5-1）----------
@@ -410,6 +459,9 @@ class Day {
       focusMs,
       distractMs,
       awayMs,
+      remoteMs: this.remoteMs + (this.remoteStartAt
+        ? Math.max(0, end - this.remoteStartAt) : 0),
+      remoteSegments: this.remoteSegments.slice(),
       blocks,
       episodes,
       blockCount: blocks.length,
