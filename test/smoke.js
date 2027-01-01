@@ -162,6 +162,15 @@ const BASE = () => `http://127.0.0.1:${D.getPort()}`;
   ok('/report 记下 tabId', D.getLastTab() && D.getLastTab().tabId === 42);
   ok('/report 响应体带 cmd 字段', Object.prototype.hasOwnProperty.call(j, 'cmd'));
 
+  r = await fetch(`${BASE()}/report`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: 'null',
+  });
+  j = await r.json();
+  ok('/report 拒绝非对象 body 且不抛异常', r.status === 400 && j.ok === false, JSON.stringify(j));
+  ok('/report 非对象 body 不覆盖上次标签页', D.getLastTab() && D.getLastTab().tabId === 42);
+
   r = await fetch(`${BASE()}/ack`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -350,6 +359,10 @@ const BASE = () => `http://127.0.0.1:${D.getPort()}`;
     ok('⑤ 声明卡标了 declare（可取消）',
        uw2._lastPush && uw2._lastPush.payload && uw2._lastPush.payload.declare === true,
        JSON.stringify(uw2._lastPush && uw2._lastPush.payload));
+    D.showReminder({ distractMs: 5000, site: 'bilibili.com', level: 1 });
+    ok('⑤ 声明卡收到压力数据仍保留 declare',
+       uw2._lastPush && uw2._lastPush.payload && uw2._lastPush.payload.declare === true,
+       JSON.stringify(uw2._lastPush && uw2._lastPush.payload));
     send('urge-cancel');
     ok('⑤ 声明卡可以取消', uw2.isVisible() === false);
 
@@ -513,6 +526,28 @@ const BASE = () => `http://127.0.0.1:${D.getPort()}`;
     D.saveDay();
     const saved3 = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
     ok('新日作为独立记录落盘', saved3.days.length === 2, `days=${saved3.days.length}`);
+
+    // 收工后重新开始监督：复用同一日对象和同一条存储记录
+    const dayBeforeResume = D.getDay();
+    dayBeforeResume.end(Date.now(), '测试收工');
+    D.saveDay();
+    send('main-resume');
+    ok('重新开始监督复用同一日对象',
+       D.getDay() === dayBeforeResume && D.getDay().supervising === true);
+    ok('重新开始监督清掉 endedAt', D.getDay().endedAt === 0);
+    D.saveDay();
+    const saved4 = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+    ok('重新开始监督不新增日记录', saved4.days.length === 2, `days=${saved4.days.length}`);
+
+    // 临时白名单缓存：跨天必须失效
+    D.setLastTab({ url: 'https://docs.example.com/x', tabId: 9, windowId: 1 });
+    send('urge-start-block', { intent: '缓存测试' });
+    send('urge-whitelist', { note: '缓存' });
+    ok('临时白名单进入判定配置', D.getEffCfg().targetSites.includes('docs.example.com'));
+    D.rolloverDayIfNeeded(Date.now() + 3 * 86400000);
+    ok('跨天后临时白名单缓存失效',
+       !D.getEffCfg().targetSites.includes('docs.example.com'),
+       JSON.stringify(D.getEffCfg().targetSites));
   }
 
   console.log(`\n${'='.repeat(46)}`);

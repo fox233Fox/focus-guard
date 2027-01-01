@@ -50,6 +50,23 @@ ok('unknown 带 reason=noTab', r.reason === 'noTab', JSON.stringify(r));
   r = judge({ process: 'msedge' }, { url: 'https://unknown-site.com/y' }, cfgW);
   ok('Edge+非白名单站→走神', r.state === 'distract');
 }
+{
+  const cfgW = { distractSites: ['bilibili.com'], targetSites: ['example.com', 'docs.example.com'] };
+  r = judge({ process: 'msedge' }, { url: 'https://example.com/a' }, cfgW);
+  ok('白名单精确域名命中', r.state === 'focus', JSON.stringify(r));
+  r = judge({ process: 'msedge' }, { url: 'https://sub.example.com/a' }, cfgW);
+  ok('白名单子域名命中', r.state === 'focus', JSON.stringify(r));
+  r = judge({ process: 'msedge' }, { url: 'https://notexample.com/a' }, cfgW);
+  ok('notexample.com 不误命中 example.com', r.state === 'distract', JSON.stringify(r));
+  r = judge({ process: 'msedge' }, { url: 'https://example.com.evil.com/a' }, cfgW);
+  ok('example.com.evil.com 不误命中', r.state === 'distract', JSON.stringify(r));
+  r = judge({ process: 'msedge' }, { url: 'https://a.docs.example.com/x' }, { distractSites: [], targetSites: ['docs.example.com'] });
+  ok('docs.example.com 命中其子域', r.state === 'focus', JSON.stringify(r));
+  r = judge({ process: 'msedge' }, { url: 'https://example.com/x' }, { distractSites: [], targetSites: ['docs.example.com'] });
+  ok('docs.example.com 不命中父域 example.com', r.state === 'distract', JSON.stringify(r));
+  r = judge({ process: 'msedge' }, { url: 'https://notbilibili.com/x' }, { distractSites: ['bilibili.com'], targetSites: [] });
+  ok('分心站标注也按域名后缀匹配', r.state === 'distract' && r.site === '(未在白名单)', JSON.stringify(r));
+}
 
 // ---------- v2：休息函数（V2-19） ----------
 console.log('\n[休息函数 breakfn]');
@@ -74,9 +91,13 @@ const bcfg = {
   blockMinMs: 25 * 60000, blockMaxMs: 90 * 60000,
   urgeGraceMs: 2000, remindIntervalMs: 4000,
   blockAfterReminds: 5, blockAfterMs: 60000,
-  blockStage2Ms: 10000, blockStage3Ms: 10000,
+  blockStage2Ms: 10000,
   awayBreakMs: 300000,
 };
+{
+  const b = new Block();
+  ok('独立构造 Block 也有默认额度上限', b.cfg.creditsCapMs === 25 * 60000, String(b.cfg.creditsCapMs));
+}
 
 // 宽限 2 秒 + 只弹一次
 {
@@ -280,6 +301,10 @@ function distractFor(d, t, seconds, site) {
   ok('有额度期间完全不提醒', !r.acts.some(a => a.type === 'remind' || a.type === 'urge'));
   ok('额度被消耗', d.current.creditLeftMs() < before, `before=${before} after=${d.current.creditLeftMs()}`);
   ok('吸收期间不判定为走神计时', d.current.distractStart === 0 || d.current.distractMs > 0);
+  const st = d.getStatus(t);
+  ok('被动吸收时状态标出额度休息中',
+     st.block && st.block.passiveRest === true && st.block.isDistracting === false,
+     JSON.stringify(st.block));
 }
 
 {
@@ -366,6 +391,64 @@ function distractFor(d, t, seconds, site) {
   acts = d.tick(t, { state: 'focus' });
   ok('静默到点结束', acts.some(a => a.type === 'silenceEnd'), JSON.stringify(acts.map(a => a.type)));
 }
+{
+  const d = new Day(dcfg);
+  let t = 1000;
+  d.start(t);
+  d.beginBlock(t, '静默计时');
+  d.tick(t += 1000, { state: 'focus' });
+  const before = d.current.focusMs;
+  d.silence(t, 60000, '开会');
+  d.tick(t += 1000, { state: 'distract', site: 'bilibili.com' });
+  t += 60000;
+  d.tick(t, { state: 'focus' });
+  ok('静默期间不计入专注', d.current.focusMs === before, `before=${before} now=${d.current.focusMs}`);
+}
+{
+  const d = new Day(dcfg);
+  let t = 1000;
+  d.start(t);
+  d.beginBlock(t, '暂停计时');
+  d.tick(t += 1000, { state: 'focus' });
+  const before = d.current.focusMs;
+  d.pause(t + 5000, '远程会话');
+  d.resume(t + 15000);
+  d.tick(t + 16000, { state: 'focus' });
+  ok('暂停/恢复间隔不计入专注', d.current.focusMs === before + 1000,
+     `before=${before} now=${d.current.focusMs}`);
+}
+{
+  const d = new Day(dcfg);
+  let t = 1000;
+  d.start(t);
+  d.beginBlock(t, '检测失败计时');
+  d.tick(t += 1000, { state: 'focus' });
+  const before = d.current.focusMs;
+  d.skipTo(t + 10000);
+  d.tick(t + 11000, { state: 'focus' });
+  ok('检测失败空档不计入专注', d.current.focusMs === before + 1000,
+     `before=${before} now=${d.current.focusMs}`);
+}
+{
+  const d = new Day(dcfg);
+  let t = 1000;
+  d.start(t);
+  d.beginBlock(t, '第一块');
+  for (let i = 0; i < 300; i++) { t += 1000; d.tick(t, { state: 'focus' }); }
+  d.end(t, '收工');
+  const startedAt = d.startedAt;
+  const blockCount = d.blocks.length;
+  const resumeAt = t + 600000;
+  d.resume(resumeAt);
+  ok('收工后重新开始沿用同一日对象', d.startedAt === startedAt && d.blocks.length === blockCount);
+  ok('重新开始后清掉旧 endedAt/endReason', d.endedAt === 0 && d.endReason === '');
+  d.beginBlock(resumeAt, '第二块');
+  let t2 = resumeAt;
+  for (let i = 0; i < 10; i++) { t2 += 1000; d.tick(t2, { state: 'focus' }); }
+  const sum = d.getSummary(t2);
+  ok('重新开始后的新块写回同一日记录', sum.blockCount === 2 && sum.endedAt === t2,
+     `blocks=${sum.blockCount} endedAt=${sum.endedAt} now=${t2}`);
+}
 
 {
   // 日层小结
@@ -410,6 +493,7 @@ const { Cooldown, PHRASES, verifyPhrase, normalize, diffConfig, isWeakening } = 
 {
   const before = {
     blockAfterReminds: 10, blockAfterMs: 90000, lockEnabled: true,
+    blockWholeBrowser: true,
     creditsCapMs: 1500000, restStartMs: 1500000, superviseOnBoot: true, autoStartBlock: true,
     urgeGraceMs: 2000, blockMaxMs: 5400000, blockMinMs: 900000,
     targetSites: ['github.com'], distractSites: ['bilibili.com', 'zhihu.com'],
@@ -433,6 +517,9 @@ const { Cooldown, PHRASES, verifyPhrase, normalize, diffConfig, isWeakening } = 
 
   ch = diffConfig(before, Object.assign({}, before, { lockEnabled: false }));
   ok('关掉锁屏=放松', ch[0].weakening === true);
+
+  ch = diffConfig(before, Object.assign({}, before, { blockWholeBrowser: false }));
+  ok('关掉阻止时最小化整个浏览器=放松', ch[0] && ch[0].weakening === true, JSON.stringify(ch));
 
   ch = diffConfig(before, Object.assign({}, before, { superviseOnBoot: false }));
   ok('关掉常开=放松', ch[0].weakening === true);
@@ -487,6 +574,12 @@ console.log('\n[块目标提示 / 配置热更新]');
   d.reconfigure({ blockMinMs: 5 * 60000 });
   ok('reconfigure 后块阈值生效', d.current.isMinOk() === true);
   ok('日层自身阈值也更新', d.cfg.blockMinMs === 5 * 60000);
+  d.reconfigure({ switchWindowMs: 60000, switchThreshold: 3, switchCooldownMs: 30000 });
+  ok('reconfigure 同步 SwitchWatcher 配置',
+     d.current.switchWatch.cfg.windowMs === 60000
+     && d.current.switchWatch.cfg.threshold === 3
+     && d.current.switchWatch.cfg.cooldownMs === 30000,
+     JSON.stringify(d.current.switchWatch.cfg));
 }
 
 // ---------- v2 修正：无块状态必须有强制力 ----------

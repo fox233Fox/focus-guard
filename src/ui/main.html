@@ -200,7 +200,7 @@
         btn.className = 'rest';
         btn.disabled = false;
         intentBox.style.display = b.intent ? 'block' : 'none';
-      } else if (b && b.isDistracting && creditLeft > 0) {
+      } else if (b && (b.isDistracting || b.passiveRest) && creditLeft > 0) {
         status.className = 'rest';
         value.textContent = '额度休息中 ' + fmt(creditLeft);
         meta.textContent = '正在用攒下的休息时间刷 ' + (b.currentSite || '?') + '，用完就开始提醒';

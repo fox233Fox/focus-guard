@@ -16,7 +16,6 @@ const DEFAULTS = {
   // 加上 0.5s 宽限 + 0.4s 轮询粒度，实际约 8.5~9 秒。
   blockAfterMs: 8000,
   blockStage2Ms: 20000,
-  blockStage3Ms: 20000,
   blockRepeatMs: 10000,   // 阻止后仍走神：每这么久再强制一次（用户还原窗口就再收走）
   lockEnabled: false,
 };

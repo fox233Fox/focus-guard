@@ -74,8 +74,6 @@ class Store {
       remote_segments: summary.remoteSegments || [],
       block_count: summary.blockCount,
       earned_ms: summary.earnedMs,
-      spent_ms: summary.spentMs,
-      credits_ms: summary.creditsMs,
       end_reason: summary.endReason || '',
       updated_at: Date.now(),
       blocks: (summary.blocks || []).map((b) => ({

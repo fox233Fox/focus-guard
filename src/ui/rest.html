@@ -72,7 +72,6 @@
     document.getElementById('btnRest').onclick = () => ipcRenderer.send('rest-continue');
 
     ipcRenderer.on('rest-data', (e, d) => paint(d));
-    ipcRenderer.send('rest-ready');
   </script>
 </body>
 </html>

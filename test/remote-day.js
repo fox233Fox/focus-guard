@@ -50,7 +50,7 @@ console.log('\n[块层 Block：远程会话]');
 const bcfg = {
   blockMinMs: 25000, blockMaxMs: 90000, awayBreakMs: 30000,
   urgeGraceMs: 1000, blockAfterMs: 5000, blockAfterReminds: 3,
-  remindIntervalMs: 1000, blockStage2Ms: 1000, blockStage3Ms: 1000,
+  remindIntervalMs: 1000, blockStage2Ms: 1000,
   blockRepeatMs: 1000, switchWindowMs: 120000, switchThreshold: 8,
   switchCooldownMs: 180000, restStartMs: 25000, creditsCapMs: 25000,
 };
@@ -73,6 +73,14 @@ const bcfg = {
   b.tick(121000, { state: 'focus' });
   ok('时间跳跃不计专注', b.focusMs === 2000, `focus=${b.focusMs}`);
 }
+{
+  const b = new Block(bcfg, { now: 1000 });
+  b.tick(2000, { state: 'focus' });
+  b.beginRemote(3000);
+  b.shiftTime(103000, 100000);
+  b.endRemote(104000);
+  ok('时间跳跃不计入块内远程时长', b.remoteMs === 1000, `remote=${b.remoteMs}`);
+}
 
 // ---------- 日层：远程段 / 跨天结束 ----------
 console.log('\n[日层 Day：远程段]');
@@ -94,6 +102,17 @@ console.log('\n[日层 Day：远程段]');
   ok('Day summary 含 remoteSegments', sum.remoteSegments.length === 1 && sum.remoteMs === 10000);
   const acts = d.tick(t + 15000, { state: 'distract', site: 'x' });
   ok('暂停中 tick 不产生动作', acts.length === 0);
+}
+{
+  const d = new Day(bcfg);
+  d.start(1000);
+  d.beginBlock(1000, 'z');
+  d.tick(2000, { state: 'focus' });
+  d.beginRemote(3000);
+  d.shiftTime(103000, 100000);
+  const seg = d.endRemote(104000);
+  ok('Day 时间跳跃不计入远程段', seg && seg.durationMs === 1000,
+     seg ? `duration=${seg.durationMs}` : 'null');
 }
 {
   const d = new Day(bcfg);
@@ -139,6 +158,9 @@ console.log('\n[历史保存 remote 字段]');
   const rec = st.getDay(id);
   ok('store 保存 remote_ms', rec.remote_ms === 5000, `remote_ms=${rec.remote_ms}`);
   ok('store 保存 remote_segments', Array.isArray(rec.remote_segments) && rec.remote_segments.length === 1);
+  ok('store 不再写旧字段 spent_ms/credits_ms',
+     rec.spent_ms === undefined && rec.credits_ms === undefined,
+     JSON.stringify({ spent_ms: rec.spent_ms, credits_ms: rec.credits_ms }));
 }
 
 console.log(`\n${'='.repeat(40)}`);

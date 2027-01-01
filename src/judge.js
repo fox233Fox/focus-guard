@@ -33,6 +33,22 @@ const INTERNAL_PREFIXES = [
 // 新标签页特征（URL 命中即视为空白新标签）
 const NEW_TAB_MARKERS = ['newtab', 'new-tab', '/ntp', 'bing.com/?form'];
 
+function hostOf(url) {
+  try { return new URL(url).hostname.toLowerCase().replace(/\.+$/, ''); } catch (e) { return ''; }
+}
+
+function normalizeDomain(domain) {
+  return String(domain || '').trim().toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '');
+}
+
+/** 域名后缀匹配：example.com 命中自身与子域，但不命中 notexample.com */
+function hostMatches(host, domain) {
+  const h = String(host || '').toLowerCase().replace(/\.+$/, '');
+  const d = normalizeDomain(domain);
+  if (!h || !d) return false;
+  return h === d || h.endsWith('.' + d);
+}
+
 function isInternalOrNewTab(url) {
   if (INTERNAL_PREFIXES.some((p) => url.startsWith(p))) return true;
   if (NEW_TAB_MARKERS.some((m) => url.includes(m))) return true;
@@ -78,8 +94,10 @@ function _judgeCore(foreground, tab, cfg) {
     return { state: 'focus', site: '', detail: `前台 ${proc}，浏览器内部页 → 专注` };
   }
 
-  // 目标站优先（明确白名单）
-  const hitTarget = targetSites.find((s) => url.includes(s));
+  const host = hostOf(url);
+
+  // 目标站优先（明确白名单）：按域名后缀匹配，避免 notexample.com 命中 example.com
+  const hitTarget = targetSites.find((s) => hostMatches(host, s));
   if (hitTarget) {
     return { state: 'focus', site: hitTarget, detail: `前台 ${proc} → 目标站 ${hitTarget}` };
   }
@@ -91,7 +109,7 @@ function _judgeCore(foreground, tab, cfg) {
 
   // 其它一切网页 → 走神（默认拒绝，白名单核心）
   // 命中已知分心站则标注站名，否则标注为「未在白名单」
-  const hitDistract = distractSites.find((s) => url.includes(s));
+  const hitDistract = distractSites.find((s) => hostMatches(host, s));
   const siteLabel = hitDistract || '(未在白名单)';
   return { state: 'distract', site: siteLabel, detail: `前台 ${proc} → 走神 ${siteLabel}` };
 }
@@ -124,5 +142,6 @@ function applyIdle(j, idleMs, cfg) {
 
 module.exports = {
   judge, applyIdle,
+  hostOf, hostMatches,
   BROWSER_PROCESSES, DEFAULT_DISTRACT_SITES, DEFAULT_TARGET_SITES,
 };

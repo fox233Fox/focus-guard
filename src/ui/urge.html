@@ -48,8 +48,6 @@
     .btns button:active { transform: scale(.96); }
     .btns button:disabled { opacity: .35; cursor: not-allowed; }
     #btnBack { background: #16a34a; color: #fff; }
-    #btnBreak { background: #2563eb; color: #fff; }
-    #btnLook { background: #4b5563; color: #e5e7eb; }
     #btnStart { background: #2563eb; color: #fff; }
     #btnDayEnd { background: #7f1d1d; color: #fecaca; }
     #btnWhitelist { background: #15803d; color: #dcfce7; }
@@ -75,7 +73,6 @@
 
     <div class="btns" id="btnsBack">
       <button id="btnBack">回去继续</button>
-      <button id="btnBreak">用额度休息</button>
       <button id="btnDayEnd2">收工</button>
     </div>
     <div class="btns" id="btnsStart" style="display:none">
@@ -150,12 +147,6 @@
         document.getElementById('btnsStart').style.display = 'none';
         document.getElementById('btnsWl').style.display = 'flex';
 
-        // 有额度时打开分心网页会被静默吸收，根本不会弹这张卡（V3-2）。
-        // 所以这里几乎总是「没额度」状态：只留「回去继续」和「收工」。
-        const noCredit = creditsMin <= 0;
-        const bb = document.getElementById('btnBreak');
-        bb.style.display = noCredit ? 'none' : '';
-        bb.textContent = '用额度休息 ' + creditsMin + ' 分';
       }
 
       // 只在「第一次显示」或「模式切换」时重置输入框，
@@ -184,7 +175,6 @@
     }
 
     document.getElementById('btnBack').onclick = () => submitThen('urge-back');
-    document.getElementById('btnBreak').onclick = () => submitThen('urge-break');
     document.getElementById('btnDayEnd2').onclick = () => ipcRenderer.send('urge-dayend');
     document.getElementById('btnStart').onclick = () => {
       ipcRenderer.send('urge-start-block', { intent: noteValue() });

@@ -80,6 +80,12 @@ class Day {
     this.supervising = false;
     this.endedAt = now;
     this.endReason = reason;
+    this.silenceUntil = 0;
+    this.silenceReason = '';
+    this.nbDistractStart = 0;
+    this.nbUrged = false;
+    this.nbHoldUntil = 0;
+    this.nbEsc.reset();
     this.log.push({ t: now, type: 'dayEnd', reason });
     return this.getSummary(now);
   }
@@ -121,6 +127,25 @@ class Day {
   shiftTime(now, gap) {
     if (!(gap > 0)) return;
     if (this.current) this.current.shiftTime(now, gap);
+    if (this.remoteStartAt) this.remoteStartAt += gap;
+    this.nbDistractStart = 0;
+    this.nbUrged = false;
+    this.nbHoldUntil = 0;
+    this.nbEsc.reset();
+  }
+
+  /**
+   * 把距上次块计时基准的间隔整段跳过（静默 / 暂停 / 前台检测失败）。
+   * 不计入专注、走神或离开，并重置无块走神阶梯。
+   */
+  skipTo(now) {
+    let gap = 0;
+    if (this.current) {
+      gap = Math.max(0, now - this.current.lastTickAt);
+      if (gap > 0) this.current.shiftTime(now, gap);
+      else this.current.lastTickAt = now;
+    }
+    if (gap > 0 && this.remoteStartAt) this.remoteStartAt += gap;
     this.nbDistractStart = 0;
     this.nbUrged = false;
     this.nbHoldUntil = 0;
@@ -269,6 +294,7 @@ class Day {
       if (now < this.silenceUntil) return acts;
       this.silenceUntil = 0;
       this.silenceReason = '';
+      this.skipTo(now);
       acts.push({ type: 'silenceEnd' });
       this.log.push({ t: now, type: 'silenceEnd' });
     }
@@ -365,6 +391,7 @@ class Day {
   }
 
   pause(now, reason) {
+    this.skipTo(now);
     this.supervising = false;
     this.log.push({ t: now, type: 'pause', reason: String(reason || '') });
   }
@@ -374,11 +401,23 @@ class Day {
     if (this.current) {
       this.current.cfg = Object.assign({}, this.current.cfg, cfg);
       this.current.esc.cfg = Object.assign({}, this.current.esc.cfg, cfg);
+      if (this.current.switchWatch) {
+        this.current.switchWatch.reconfigure({
+          windowMs: this.cfg.switchWindowMs,
+          threshold: this.cfg.switchThreshold,
+          cooldownMs: this.cfg.switchCooldownMs,
+        });
+      }
     }
     this.nbEsc.cfg = Object.assign({}, this.nbEsc.cfg, cfg);
   }
 
   resume(now) {
+    this.skipTo(now);
+    this.silenceUntil = 0;
+    this.silenceReason = '';
+    this.endedAt = 0;
+    this.endReason = '';
     this.supervising = true;
     this.log.push({ t: now, type: 'resume' });
   }
@@ -410,7 +449,6 @@ class Day {
       // 兼容旧字段
       creditsMs: creditLeftMs,
       earnedMs: b ? b.creditTotalMs() : 0,
-      spentMs: b ? b.restUsedMs : 0,
       block: b ? {
         id: b.id,
         intent: b.intent,
@@ -418,6 +456,7 @@ class Day {
         distractMs: b.distractMs,
         awayMs: b.awayMs,
         isDistracting: !!b.distractStart,
+        passiveRest: !!b.consumingRest,
         currentSite: b.distractSite || b.restSite || '',
         restSite: b.restSite || '',
         state: b.state,
@@ -469,7 +508,6 @@ class Day {
       creditUsedMs,
       // 兼容旧字段
       earnedMs: creditTotalMs,
-      spentMs: creditUsedMs,
       creditsMs: 0,
       endReason: this.endReason,
       log: this.log.slice(),

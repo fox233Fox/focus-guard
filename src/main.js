@@ -18,7 +18,7 @@ const { Day } = require('./day');
 const { Store } = require('./store');
 const { focusWindowByPid, minimizeWindowsByPid, lockWorkstation } = require('./win32');
 const { loadConfig, saveConfig, CONFIG_VERSION } = require('./config');
-const { Cooldown, verifyPhrase, diffConfig, isWeakening, PHRASES, closingSpec } = require('./friction');
+const { diffConfig, isWeakening, PHRASES, closingSpec } = require('./friction');
 const {
   buildCommand, syncAutostart, buildTaskCommand, splitCommand, TASK_TIME,
   setScheduledTask, getScheduledTask, hasAutoStartFlag,
@@ -315,6 +315,7 @@ function showReminder(action) {
     const st = day.getStatus(Date.now());
     pushWhenReady(W.urge, 'urge-data', {
       needIntent: !st.block,
+      declare: _urgeMode === 'declare',
       site: action.site || '',
       distractMs: action.distractMs,
       intent: st.block ? st.block.intent : '',
@@ -958,7 +959,11 @@ async function handleBlock(a) {
   const targetInOtherApp = targetPid && browserPid && targetPid !== browserPid;
 
   // ① 有任务声明且目标也在浏览器 → 让扩展精确切回目标标签（修 F2）
-  if (!noBlock && lastTargetTabId && !targetInOtherApp) {
+  // 开启 blockWholeBrowser 后跳过这一步：目标在同一个 Edge 里时直接最小化整个浏览器。
+  if (CFG.blockWholeBrowser && !targetInOtherApp) {
+    log('[BLOCK] 已开启强制最小化：跳过切回目标标签');
+  }
+  if (!CFG.blockWholeBrowser && !noBlock && lastTargetTabId && !targetInOtherApp) {
     ok = await tryActivateTab(lastTargetTabId);
     log(ok
       ? `[BLOCK] 扩展已切回目标标签 tabId=${lastTargetTabId}`
@@ -1003,7 +1008,7 @@ function forceReminderFront() {
 }
 
 function isOwnWindowFocused() {
-  for (const w of [W.urge, W.reminder, W.confirm, W.breakWin, W.summary, W.main, W.settings, W.history]) {
+  for (const w of [W.urge, W.reminder, W.confirm, W.breakWin, W.restWin, W.summary, W.main, W.settings, W.history]) {
     if (w && !w.isDestroyed() && w.isFocused()) return true;
   }
   return false;
@@ -1087,8 +1092,13 @@ async function pollOnce() {
   let fw = null;
   try { fw = await getForegroundWindow(); } catch (e) { /* 忽略 */ }
   if (!fw) {
-    if (!fw) poll._misses = (poll._misses || 0) + 1;
+    poll._misses = (poll._misses || 0) + 1;
+    if (day) day.skipTo(now);
     return;
+  }
+  if (poll._misses) {
+    poll._misses = 0;
+    if (day) day.skipTo(now);
   }
 
   // V6：启动/跨天/唤醒后，等到「等待起点之后」的第一次键鼠输入才自动开块
@@ -1213,23 +1223,28 @@ function startServer() {
         let body = '';
         req.on('data', (c) => { body += c; });
         req.on('end', () => {
-          try {
-            const prev = lastTab;
-            lastTab = JSON.parse(body);
-            const now = Date.now();
-            const firstEver = !lastReportAt;
-            lastReportAt = now;
-            extNoTabSince = 0;   // 上报恢复 → 解除「扩展未连接」
-            // 第一次连上、或距上次记录超过 1 分钟才打一行，避免刷屏
-            if (firstEver || now - lastReportLogAt > 60000) {
-              lastReportLogAt = now;
-              log(`[EXT] 扩展上报：${lastTab && lastTab.url ? lastTab.url : '(无 url)'}`);
-            }
-            // 标签页变化 → 立刻判一次，不等下一个轮询周期
-            if (!prev || prev.url !== lastTab.url || prev.tabId !== lastTab.tabId) {
-              schedulePoll(0);
-            }
-          } catch (e) {}
+          let parsed = null;
+          try { parsed = JSON.parse(body); } catch (e) {}
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'badBody', cmd: nextCmd() }));
+            return;
+          }
+          const prev = lastTab;
+          lastTab = parsed;
+          const now = Date.now();
+          const firstEver = !lastReportAt;
+          lastReportAt = now;
+          extNoTabSince = 0;   // 上报恢复 → 解除「扩展未连接」
+          // 第一次连上、或距上次记录超过 1 分钟才打一行，避免刷屏
+          if (firstEver || now - lastReportLogAt > 60000) {
+            lastReportLogAt = now;
+            log(`[EXT] 扩展上报：${lastTab && lastTab.url ? lastTab.url : '(无 url)'}`);
+          }
+          // 标签页变化 → 立刻判一次，不等下一个轮询周期
+          if (!prev || prev.url !== lastTab.url || prev.tabId !== lastTab.tabId) {
+            schedulePoll(0);
+          }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           // 顺路把待执行指令带回去
           res.end(JSON.stringify({ ok: true, cmd: nextCmd() }));
@@ -1281,6 +1296,7 @@ function updateTray() {
   else if (remotePaused) statusLabel = '⏸ 远程已结束（等你重新开始）';
   else if (!st.supervising) statusLabel = '○ 已收工（监督关闭）';
   else if (st.onBreak) statusLabel = `☕ 休息中 ${fmtMs(st.breakLeftMs)}`;
+  else if (st.block && st.block.passiveRest) statusLabel = `☕ 额度休息中 ${fmtMs(st.creditLeftMs)} @ ${st.block.currentSite || '?'}`;
   else if (st.block && st.block.isDistracting) statusLabel = `● 走神中 ${fmtMs(st.block.distractMs)} @ ${st.block.currentSite || '?'}`;
   else if (st.block) statusLabel = `● 专注中 ${fmtMs(st.block.focusMs)} · 额度 ${Math.floor(st.creditLeftMs / 60000)}m`;
   else statusLabel = pendingAutoBlock ? '○ 等待键鼠活动后自动开块' : '○ 待声明块';
@@ -1389,6 +1405,7 @@ function rolloverDayIfNeeded(now) {
   try {
     day.end(boundary, '跨天自动收工');
     saveDay();
+    invalidateEffCfg();
   } catch (e) {
     log(`[DAY] 跨天保存失败：${e && e.message}`);
   }
@@ -1662,6 +1679,7 @@ function doDayEnd(reason) {
   remotePaused = false;
   const sum = day.end(Date.now(), reason || '(未填)');
   saveDay();
+  invalidateEffCfg();
   log(`[DAY] 收工，理由：${reason || '(未填)'}`);
   hideUrge();
   hideReminder();
@@ -1679,6 +1697,7 @@ function resumeDay() {
   remotePaused = false;
   pendingAutoBlock = false;
   day.resume(Date.now());
+  invalidateEffCfg();
   log('[DAY] 重新开始监督');
   updateTray();
   pushMainStatus();
@@ -1732,18 +1751,6 @@ ipcMain.on('urge-back', async () => {
   const ok = await returnToWork();
   log(`[URGE] 选择回去继续：${ok ? '已切回工作窗口/标签' : '没有可切的目标，卡片保持显示'}`);
   if (ok) hideUrge();
-});
-
-ipcMain.on('urge-break', () => {
-  const r = startRest();
-  if (!r.ok) log(`[URGE] 进入休息被拒：${r.reason}`);
-});
-
-// 「就看一会儿」已取消：额度不够时本来就没有可花的东西，
-// 有额度时打开分心网页会被静默吸收，根本不会弹这张卡（V3-2）。
-ipcMain.on('urge-look', () => {
-  hideUrge();
-  log('[URGE] 用户选择继续（无额度可花）');
 });
 
 ipcMain.on('urge-start-block', (e, d) => {
@@ -2065,6 +2072,7 @@ module.exports = {
     getFriction: () => friction,
     getEffCfg: () => effectiveCfg(),
     getWindows: () => W,
+    showReminder,
     queueCmd: (cmd) => queueCommand(cmd),
     tryActivateTab,
     /** 用指定时间戳喂一次判定并跑完动作（无头测试用） */

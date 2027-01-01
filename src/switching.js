@@ -33,6 +33,15 @@ class SwitchWatcher {
     this.reset();
   }
 
+  /** 配置热更新：设置里改了窗口/阈值/冷却后，对当前块立即生效 */
+  reconfigure(cfg = {}) {
+    const next = {};
+    for (const k of Object.keys(cfg)) {
+      if (cfg[k] !== undefined) next[k] = cfg[k];
+    }
+    this.cfg = Object.assign({}, this.cfg, next);
+  }
+
   /** 清空一切（换块时调用） */
   reset() {
     this.events = [];        // {at, from, to, dwellMs, site}

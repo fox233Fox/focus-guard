@@ -4,7 +4,7 @@
 //   改配置：60 秒冷却 + 抄写固定话 + 降级确认（逐项列出你要改什么）
 //   结束/退出：3 分钟倒计时冷却 + 抄写「我确认放弃本次专注」
 //              （V5-2 分级：今天已经达标 → 冷却 0 + 免抄写，只留一句理由）
-//   首次走神宽限 2 秒（在 block.js 里）
+//   首次走神宽限默认 0.5 秒（在 block.js 里）
 //
 // 设计原则：摩擦的目的不是拦住你，是让你在冲动时刻「看见自己正在做什么」。
 // 所以除了冷却，还必须让你逐项看见「你在把哪个参数调松」。
@@ -141,6 +141,7 @@ const DIRECTION = [
   { key: 'switchCooldownMs', label: '切换提醒冷却', weaken: 'higher' },
   // 这几个是「开关/上限」，调低 = 放松
   { key: 'lockEnabled', label: '锁屏', weaken: 'lower' },
+  { key: 'blockWholeBrowser', label: '阻止时最小化整个浏览器', weaken: 'lower' },
   { key: 'superviseOnBoot', label: '开机常开监督', weaken: 'lower' },
   { key: 'autoStartBlock', label: '启动即开块', weaken: 'lower' },
   // V6：打开「等键鼠活动再开块」/「远程时暂停」= 放松监督，需摩擦确认

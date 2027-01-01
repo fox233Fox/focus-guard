@@ -78,6 +78,7 @@ stop.bat
 | 键鼠空闲 5 分钟且不在分心站 | **离开**（暂停计时，不算走神） |
 | **浏览器但拿不到标签页**（扩展没连上） | **unknown**：不判走神、不升级，改为提示「扩展未连接」 |
 
+> 白名单按域名后缀匹配：`example.com` 匹配自身及 `*.example.com`，但不会误命中 `notexample.com`。
 > 最后一条很重要：中午吃饭、开会、用平板干活时，PC 空闲不等于走神。只有「前台是分心站」时空闲再久也算走神（人在看视频）。
 
 ### 双层结构
@@ -300,6 +301,7 @@ node tools/bench-detect.js       # 检测链路延迟实测（需真实桌面）
 | `urgeGraceMs` | 500 | 首次走神宽限（误点链接不弹窗） |
 | `blockAfterMs` | 8000 | 走神满 8 秒就强制收走（十秒内退出页面） |
 | `blockAfterReminds` | 3 | 或连续提醒 3 次就进入阻止 |
+| `blockWholeBrowser` | true | 阻止时直接最小化整个浏览器，不先切回目标标签 |
 | `blockRepeatMs` | 10 秒 | 还原窗口后多久再收走一次 |
 | `idleAwayMs` / `awayBreakMs` | 5 / 30 分钟 | 离开判定与中断 |
 | `endCooldownMs` / `configCooldownMs` | 3 分钟 / 60 秒 | 摩擦冷却 |

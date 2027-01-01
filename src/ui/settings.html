@@ -158,6 +158,10 @@
     <div><label>锁屏强制冷静</label><div class="hint">阻止 stage2（默认关，避免误锁）</div></div>
     <div><input type="checkbox" id="lockEnabled"></div>
   </div>
+  <div class="row">
+    <div><label>阻止时最小化整个浏览器</label><div class="hint">跳过“切回目标标签”，直接最小化 Edge；目标在别的程序时仍切到目标程序</div></div>
+    <div><input type="checkbox" id="blockWholeBrowser"></div>
+  </div>
 
   <div class="section">分心站<span class="note">命中只用于标注，白名单制下其余网页也算走神</span></div>
   <div class="tags" id="distractTags"></div>
@@ -244,6 +248,7 @@
       document.getElementById('blockAfterReminds').value = c.blockAfterReminds;
       document.getElementById('blockAfterSec').value = c.blockAfterMs / 1000;
       document.getElementById('lockEnabled').checked = !!c.lockEnabled;
+      document.getElementById('blockWholeBrowser').checked = !!c.blockWholeBrowser;
       redraw();
       updatePreview();
     }
@@ -278,6 +283,7 @@
       cfg.blockAfterReminds = n('blockAfterReminds', 3);
       cfg.blockAfterMs = n('blockAfterSec', 8) * 1000;
       cfg.lockEnabled = document.getElementById('lockEnabled').checked;
+      cfg.blockWholeBrowser = document.getElementById('blockWholeBrowser').checked;
       return cfg;
     }
 

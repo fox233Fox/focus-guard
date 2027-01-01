@@ -42,10 +42,10 @@ const DEFAULTS = {
   blockAfterReminds: 3,
   blockAfterMs: 8000,         // V3-10：走神 8 秒就强制收走（十秒内退出）
   blockStage2Ms: 20000,
-  blockStage3Ms: 20000,
   blockRepeatMs: 10000,
   lockEnabled: false,
   awayBreakMs: 30 * 60000,
+  creditsCapMs: 25 * 60000,   // 单块额度上限（独立构造 Block 时也不能是无限）
   // V4-7 短时间来回切页面
   switchWindowMs: 120000,
   switchThreshold: 8,
@@ -78,7 +78,7 @@ class Block {
     this.tempSites = [];
     this.tempAllowLog = [];   // {site, at, note} 记录为什么放行，进小结
 
-    this.state = 'focus';     // focus | rest | paused | done
+    this.state = 'focus';     // focus | rest | done
     this.done = false;
     this.settleReason = '';
     this.endedAt = 0;
@@ -159,18 +159,6 @@ class Block {
     this.intent = String(intent || '').trim();
   }
 
-  pause() {
-    if (this.done) return;
-    this.state = 'paused';
-    this.pauseAt = Date.now();
-  }
-
-  resume(now) {
-    if (this.done) return;
-    this.state = 'focus';
-    this.lastTickAt = now;
-  }
-
   /** 显式休息：额度按墙钟消耗（用户选「继续休息」后进入） */
   beginRest(now) {
     if (this.done || this.creditLeftMs() <= 0) return false;
@@ -227,10 +215,12 @@ class Block {
     if (this.done || !(gap > 0)) return;
     this.lastTickAt = now;
     if (this.awaySince) this.awaySince += gap;
+    if (this.remoteStartAt) this.remoteStartAt += gap;
     if (this.distractStart) {
       this.distractStart += gap;
       const ep = this.episodes[this.episodes.length - 1];
       if (ep) ep.startAt += gap;
+      this.urgePrompted = false;
     }
     this.esc.reset();
   }
@@ -245,11 +235,6 @@ class Block {
     const acts = [];
     const dt = Math.max(0, now - this.lastTickAt);
     this.lastTickAt = now;
-
-    if (this.state === 'paused') {
-      this.switchWatch.observe(now, { state: 'idle' });
-      return acts;
-    }
 
     // ---- 显式休息：不判定，额度按墙钟消耗 ----
     if (this.state === 'rest') {
