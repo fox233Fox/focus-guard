@@ -26,6 +26,7 @@ const {
 const { stopWorker: stopPsWorker, getMode: getDetectMode } = require('./foreground');
 const { detectRemote, stopWorker: stopSessionWorker } = require('./session');
 const { dayKeyOf: clockDayKeyOf, dayBoundaryAt: clockDayBoundaryAt, shouldAutoBlock } = require('./clock');
+const { normalizeSiteList } = require('./whitelist');
 
 // 检测粒度：常驻 PowerShell 单次往返 6~20ms，400ms 轮询 CPU 占用约 2%，
 // 换来「切到分心站几乎立刻被抓到」。扩展上报事件还会额外触发一次立即轮询。
@@ -76,7 +77,7 @@ let remoteFailWarnedAt = 0;
 // 窗口句柄
 const W = {
   main: null, urge: null, reminder: null, breakWin: null,
-  confirm: null, summary: null, settings: null, history: null, restWin: null,
+  confirm: null, summary: null, settings: null, history: null, restWin: null, whitelist: null,
 };
 
 // 扩展指令队列（同一时刻只挂一条）
@@ -244,6 +245,10 @@ function syncUrgeCard(j) {
 
   // V5-1：休息窗口 / 块内休息 / 静默期间，走神压力一律不出现
   if (st.onBreak || st.silenced) { hideUrge(); return; }
+
+  // V8：切页/页面加载时扩展会短暂拿不到标签页（unknown）。
+  // 这时保持现状，不要把卡片收起再弹一次 —— 旧实现会连走神计时一起清零。
+  if (j && j.state === 'unknown') return;
 
   const distracting = j && j.state === 'distract' && !j.away;
   if (!distracting) { hideUrge(); _lastUrgeKey = ''; return; }
@@ -583,6 +588,28 @@ function createHistoryWin() {
   return W.history;
 }
 
+// ---------- V8：永久白名单管理 ----------
+function createWhitelistWin() {
+  if (W.whitelist && !W.whitelist.isDestroyed()) { W.whitelist.focus(); return W.whitelist; }
+  W.whitelist = makeWin({ width: 520, height: 640 });
+  W.whitelist.loadFile(path.join(__dirname, 'ui', 'whitelist.html'));
+  W.whitelist.once('ready-to-show', () => {
+    pushWhitelistData();
+    W.whitelist.center();
+    W.whitelist.show();
+  });
+  onClosedClear(W.whitelist, 'whitelist');
+  return W.whitelist;
+}
+
+function pushWhitelistData() {
+  if (!W.whitelist || W.whitelist.isDestroyed()) return;
+  W.whitelist.webContents.send('wl-data', {
+    sites: (CFG.targetSites || []).slice(),
+    currentDomain: (lastTab && lastTab.url) ? extractDomain(lastTab.url) : '',
+  });
+}
+
 // ---------- 主控制界面 ----------
 function createMainWin(show = true) {
   if (W.main && !W.main.isDestroyed()) {
@@ -632,6 +659,7 @@ function applyConfig(newCfg) {
   invalidateEffCfg();
   if (day) day.reconfigure(newCfg);
   if (!CFG.remotePause && remoteActive) endRemoteState(Date.now(), '设置关闭远程检测');
+  if (W.whitelist && !W.whitelist.isDestroyed()) pushWhitelistData();
   syncAutostartIfNeeded();
   log('[CONFIG] 已保存并生效');
   updateTray();
@@ -904,6 +932,16 @@ async function handleAction(a) {
       log('[SILENCE] 静默结束');
       break;
 
+    case 'pauseRemind': {
+      // V8：暂停监督期间定期提醒（默认 30 分钟），不催促、不强制
+      const mins = Math.round((a.elapsedMs || 0) / 60000);
+      const step = Math.round((a.stepMs || CFG.pauseRemindMs || 1800000) / 60000);
+      log(`[PAUSE] 已暂停 ${mins} 分钟，提醒是否回到监管状态（每 ${step} 分钟一次）`);
+      toast(`已暂停 ${mins} 分钟：要不要回到监管状态？点「继续监督」恢复（当前块接着计时）。`,
+        CFG.lastIntent || '', 8000);
+      break;
+    }
+
     case 'targetReached':
       log(`[BLOCK] 到达目标时长 ${Math.round(a.focusMs / 60000)}min，可用休息额度 ${Math.round((a.creditTotalMs || 0) / 60000)}min`);
       toast(
@@ -1008,7 +1046,7 @@ function forceReminderFront() {
 }
 
 function isOwnWindowFocused() {
-  for (const w of [W.urge, W.reminder, W.confirm, W.breakWin, W.restWin, W.summary, W.main, W.settings, W.history]) {
+  for (const w of [W.urge, W.reminder, W.confirm, W.breakWin, W.restWin, W.summary, W.main, W.settings, W.history, W.whitelist]) {
     if (w && !w.isDestroyed() && w.isFocused()) return true;
   }
   return false;
@@ -1189,6 +1227,7 @@ function startServer() {
         res.end(JSON.stringify({
           ok: true, name: 'focus-guard', v: 2,
           supervising: day ? day.supervising : false,
+          paused: day ? !!day.paused : false,
           onBreak: day ? day.getStatus(Date.now()).onBreak : false,
           // V4-5：暴露扩展连接状态，便于外部自检
           lastReportAt: lastReportAt || 0,
@@ -1294,6 +1333,7 @@ function updateTray() {
   let statusLabel;
   if (remoteActive) statusLabel = '🛰 远程暂停中（不计专注）';
   else if (remotePaused) statusLabel = '⏸ 远程已结束（等你重新开始）';
+  else if (st.paused) statusLabel = `⏸ 已暂停 ${fmtMs(st.pauseElapsedMs)}（每 ${Math.round((CFG.pauseRemindMs || 1800000) / 60000)} 分钟提醒一次）`;
   else if (!st.supervising) statusLabel = '○ 已收工（监督关闭）';
   else if (st.onBreak) statusLabel = `☕ 休息中 ${fmtMs(st.breakLeftMs)}`;
   else if (st.block && st.block.passiveRest) statusLabel = `☕ 额度休息中 ${fmtMs(st.creditLeftMs)} @ ${st.block.currentSite || '?'}`;
@@ -1336,12 +1376,13 @@ function updateTray() {
     }
     blockItems.push({ type: 'separator' });
     blockItems.push({ label: '静默 15 分钟…', click: () => promptSilence() });
+    blockItems.push({ label: '暂停监督（休息 / 临时任务）', click: () => pauseDay() });
     blockItems.push({
       label: st.workDone ? '收工（今天已达标，免抄写）…' : '收工（未达标，需抄写）…',
       click: () => requestDayEnd(),
     });
   } else {
-    blockItems.push({ label: '重新开始监督', click: () => resumeDay() });
+    blockItems.push({ label: st.paused ? '继续监督' : '重新开始监督', click: () => resumeDay() });
   }
 
   tray.setContextMenu(Menu.buildFromTemplate([
@@ -1356,6 +1397,7 @@ function updateTray() {
         : '把当前标签页临时放行（本块有效）',
       click: () => whitelistCurrentSite(),
     },
+    { label: '永久白名单管理…', click: () => createWhitelistWin() },
     { label: '设置...', click: () => createSettingsWin() },
     { label: '历史...', click: () => createHistoryWin() },
     { type: 'separator' },
@@ -1689,16 +1731,36 @@ function doDayEnd(reason) {
   pushMainStatus();
 }
 
+/**
+ * V8：暂停监督（用户主动，不是收工）。
+ * 与「收工」的区别：不结束这一天、不结算当前块，只是冻结判定与计时；
+ * 恢复后当前块接着计时。暂停期间完全不判定、不提醒，只每隔 pauseRemindMs
+ * 提醒一次「已暂停多久，是否回到监管状态」。
+ */
+function pauseDay(reason = '手动暂停') {
+  if (!day || !day.supervising || day.paused) return;
+  pendingAutoBlock = false;
+  day.pause(Date.now(), reason);
+  hideUrge();
+  hideReminder();
+  hideBreakWin();
+  hideRestWin();
+  log(`[DAY] 暂停监督：${reason}（块与计时保留，恢复后接着算）`);
+  updateTray();
+  pushMainStatus();
+}
+
 function resumeDay() {
   if (remoteActive) {
     toast('远程会话中，暂不能恢复监督', '', 4000);
     return;
   }
+  const wasPaused = !!(day && day.paused);
   remotePaused = false;
   pendingAutoBlock = false;
   day.resume(Date.now());
   invalidateEffCfg();
-  log('[DAY] 重新开始监督');
+  log(`[DAY] 重新开始监督${wasPaused ? '（从暂停恢复，块接着计时）' : ''}`);
   updateTray();
   pushMainStatus();
 }
@@ -1813,6 +1875,10 @@ ipcMain.on('confirm-ok', (e, d) => {
       if (W.settings && !W.settings.isDestroyed()) {
         W.settings.webContents.send('settings-saved', { pending: false });
       }
+      // 白名单管理窗同理
+      if (W.whitelist && !W.whitelist.isDestroyed()) {
+        W.whitelist.webContents.send('wl-saved', { pending: false, sites: (CFG.targetSites || []).slice() });
+      }
     }
   }
 });
@@ -1870,6 +1936,38 @@ ipcMain.on('settings-save', (e, newCfg) => {
 ipcMain.on('settings-close', () => {
   if (W.settings && !W.settings.isDestroyed()) W.settings.close();
 });
+// V8：永久白名单管理窗
+ipcMain.on('wl-open', () => { createWhitelistWin(); });
+ipcMain.on('wl-data-req', () => { pushWhitelistData(); });
+ipcMain.on('wl-close', () => { if (W.whitelist && !W.whitelist.isDestroyed()) W.whitelist.close(); });
+ipcMain.on('wl-current', () => {
+  const domain = (lastTab && lastTab.url) ? extractDomain(lastTab.url) : '';
+  if (W.whitelist && !W.whitelist.isDestroyed()) W.whitelist.webContents.send('wl-domain', { domain });
+});
+ipcMain.on('wl-save', (e, payload) => {
+  const sites = normalizeSiteList(payload && payload.sites);
+  const nextCfg = Object.assign({}, CFG, { targetSites: sites });
+  const changes = diffConfig(CFG, nextCfg);
+  if (isWeakening(changes)) {
+    pendingConfig = nextCfg;
+    startFriction({
+      kind: 'config',
+      title: '确认放宽永久白名单？',
+      desc: '把站点加入永久白名单会让它一直算专注。确认后需要抄写一句话才生效。',
+      phraseKey: 'config',
+      cooldownMs: CFG.configCooldownMs,
+      changes,
+    });
+    if (W.whitelist && !W.whitelist.isDestroyed()) {
+      W.whitelist.webContents.send('wl-saved', { pending: true, sites: (CFG.targetSites || []).slice() });
+    }
+  } else {
+    applyConfig(nextCfg);
+    if (W.whitelist && !W.whitelist.isDestroyed()) {
+      W.whitelist.webContents.send('wl-saved', { pending: false, sites: (CFG.targetSites || []).slice() });
+    }
+  }
+});
 ipcMain.on('history-close', () => {
   if (W.history && !W.history.isDestroyed()) W.history.close();
 });
@@ -1886,6 +1984,7 @@ ipcMain.on('main-break-end', () => { endRestNow(); });
 ipcMain.on('main-silence', () => { promptSilence(); });
 ipcMain.on('main-dayend', () => { requestDayEnd(); });
 ipcMain.on('main-resume', () => { resumeDay(); });
+ipcMain.on('main-pause', () => { pauseDay(); });
 ipcMain.on('main-settings', () => { createSettingsWin(); });
 ipcMain.on('main-history', () => { createHistoryWin(); });
 ipcMain.on('main-tray', () => { if (W.main && !W.main.isDestroyed()) W.main.hide(); });
@@ -2059,7 +2158,7 @@ app.on('before-quit', () => {
 
 // 供无头集成测试（test/smoke.js）访问内部状态；正常运行时无人调用
 module.exports = {
-  startBlock, settleCurrent, startRest, endRestNow, poll,
+  startBlock, settleCurrent, startRest, endRestNow, poll, pauseDay, resumeDay,
   _debug: {
     getDay: () => day,
     getCfg: () => CFG,
@@ -2099,6 +2198,10 @@ module.exports = {
       return !!pollTimer;
     },
     saveDay,
+    pause: () => pauseDay(),
+    resume: () => resumeDay(),
+    getWhitelist: () => (CFG.targetSites || []).slice(),
+    createWhitelistWin,
     getRemote: () => ({ active: remoteActive, startedAt: remoteStartedAt }),
     getPendingAutoBlock: () => ({ pending: pendingAutoBlock, since: autoBlockWaitSince }),
     getDayKey: () => currentDayKey,

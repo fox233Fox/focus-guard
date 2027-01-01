@@ -127,6 +127,12 @@
     <div><input type="number" id="configCooldownSec" min="0" max="600" step="10"><span class="unit">秒</span></div>
   </div>
 
+  <div class="section">暂停监督<span class="note">手动暂停后完全不判定、不计时，只定期提醒</span></div>
+  <div class="row">
+    <div><label>暂停提醒间隔</label><div class="hint">暂停期间每隔这么久提醒一次「已暂停多久，是否回到监管状态」</div></div>
+    <div><input type="number" id="pauseRemindMin" min="5" max="180" step="5"><span class="unit">分钟</span></div>
+  </div>
+
   <div class="section">离开检测<span class="note">PC 空闲不等于走神</span></div>
   <div class="row">
     <div><label>空闲多久算离开</label><div class="hint">键鼠无输入且不在分心站 → 暂停计时</div></div>
@@ -237,6 +243,7 @@
       document.getElementById('autoStartBlock').checked = !!c.autoStartBlock;
       document.getElementById('autoBlockRequireActivity').checked = !!c.autoBlockRequireActivity;
       document.getElementById('remotePause').checked = !!c.remotePause;
+      document.getElementById('pauseRemindMin').value = (c.pauseRemindMs || 1800000) / M;
       document.getElementById('urgeGraceSec').value = (c.urgeGraceMs || 0) / 1000;
       document.getElementById('silenceMin').value = c.silenceMs / M;
       document.getElementById('endCooldownMin').value = c.endCooldownMs / M;
@@ -272,6 +279,7 @@
       cfg.autoStartBlock = document.getElementById('autoStartBlock').checked;
       cfg.autoBlockRequireActivity = document.getElementById('autoBlockRequireActivity').checked;
       cfg.remotePause = document.getElementById('remotePause').checked;
+      cfg.pauseRemindMs = n('pauseRemindMin', 30) * M;
       cfg.urgeGraceMs = n('urgeGraceSec', 2) * 1000;
       cfg.silenceMs = n('silenceMin', 15) * M;
       cfg.endCooldownMs = n('endCooldownMin', 3) * M;

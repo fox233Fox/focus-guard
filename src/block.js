@@ -220,9 +220,8 @@ class Block {
       this.distractStart += gap;
       const ep = this.episodes[this.episodes.length - 1];
       if (ep) ep.startAt += gap;
-      this.urgePrompted = false;
+      this.esc.shift(gap);
     }
-    this.esc.reset();
   }
 
   /**
@@ -270,10 +269,18 @@ class Block {
 
     // V4-5：拿不到标签页 → 不判走神、不升级、也不虚增专注时长。
     // 上层会另外弹「扩展未连接」提示，这里只负责不误伤。
+    //
+    // ⚠ 关键：这里**不能**收掉走神段。切换标签页/页面加载时，扩展会短暂
+    //   上报空 url → unknown；旧实现把它当「回到专注」收掉走神段，
+    //   于是「已走神 N 秒」和阻止倒计时每切一次页就重新从 0 开始
+    //   （用户实测：「切换网页计时重新开始」）。现在只冻结计时：
+    //   走神段与升级阶梯原样保留，只是这段时间不计入走神时长。
     if (judgment.state === 'unknown') {
       if (this.distractStart) {
-        acts.push({ type: 'returned', distractMs: now - this.distractStart, site: this.distractSite });
-        this._closeEpisode(now);
+        this.distractStart += dt;
+        const ep = this.episodes[this.episodes.length - 1];
+        if (ep) ep.startAt += dt;
+        this.esc.shift(dt);
       }
       this.switchWatch.observe(now, { state: 'idle' });
       return acts;

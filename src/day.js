@@ -18,6 +18,7 @@ const DEFAULTS = {
   urgeGraceMs: 500,
   silenceMs: 15 * 60000,
   restReturnGraceMs: 60000,
+  pauseRemindMs: 30 * 60000,
 };
 
 class Day {
@@ -58,12 +59,25 @@ class Day {
     this.nbEsc = new Escalation(this.cfg);
     this.log = [];
 
+    // V8：用户主动暂停监督（不是收工）。块保留、时间冻结、完全不判定，
+    // 只每隔 pauseRemindMs 提醒一次「已暂停多久，是否回到监管状态」。
+    this.paused = false;
+    this.pauseStartedAt = 0;
+    this.pauseReason = '';
+    this.pauseRemindAt = 0;
+    // 无块走神计时的「上一拍」时间（unknown 冻结用，块层自己维护 lastTickAt）
+    this._lastTickAt = 0;
+
     this._nextBlockId = 1;
   }
 
   start(now) {
     this.startedAt = now;
     this.supervising = true;
+    this.paused = false;
+    this.pauseStartedAt = 0;
+    this.pauseReason = '';
+    this.pauseRemindAt = 0;
     this.log.push({ t: now, type: 'dayStart' });
   }
 
@@ -78,6 +92,10 @@ class Day {
     this.restStartedAt = 0;
     this.restSource = '';
     this.supervising = false;
+    this.paused = false;
+    this.pauseStartedAt = 0;
+    this.pauseReason = '';
+    this.pauseRemindAt = 0;
     this.endedAt = now;
     this.endReason = reason;
     this.silenceUntil = 0;
@@ -128,6 +146,7 @@ class Day {
     if (!(gap > 0)) return;
     if (this.current) this.current.shiftTime(now, gap);
     if (this.remoteStartAt) this.remoteStartAt += gap;
+    this._lastTickAt = now;
     this.nbDistractStart = 0;
     this.nbUrged = false;
     this.nbHoldUntil = 0;
@@ -146,6 +165,7 @@ class Day {
       else this.current.lastTickAt = now;
     }
     if (gap > 0 && this.remoteStartAt) this.remoteStartAt += gap;
+    this._lastTickAt = now;
     this.nbDistractStart = 0;
     this.nbUrged = false;
     this.nbHoldUntil = 0;
@@ -286,8 +306,27 @@ class Day {
   }
 
   tick(now, judgment) {
-    if (!this.supervising) return [];
     const acts = [];
+    const prevTickAt = this._lastTickAt || now;
+    this._lastTickAt = now;
+
+    // ---- V8：暂停监督（用户主动）----
+    // 暂停 = 完全不判定、不计时、不提醒；只每隔 pauseRemindMs 提醒一次
+    // 「已暂停多久，是否回到监管状态」。块保留、时间冻结，恢复后接着算。
+    if (this.paused) {
+      if (now >= this.pauseRemindAt) {
+        const step = this.cfg.pauseRemindMs || 30 * 60000;
+        this.pauseRemindAt = now + step;
+        acts.push({
+          type: 'pauseRemind',
+          elapsedMs: Math.max(0, now - this.pauseStartedAt),
+          stepMs: step,
+        });
+        this.log.push({ t: now, type: 'pauseRemind', elapsedMs: now - this.pauseStartedAt });
+      }
+      return acts;
+    }
+    if (!this.supervising) return acts;
 
     // ---- 静默（开会/共享屏幕）----
     if (this.silenceUntil) {
@@ -359,6 +398,14 @@ class Day {
         }
       }
     } else if (this.nbDistractStart) {
+      // 暂时拿不到判定（切标签页/扩展刷新时短暂 unknown）：不判走神，
+      // 但也别把已有走神段清掉，否则走神计时与阻止倒计时会从 0 重新开始。
+      if (judgment.state === 'unknown') {
+        const dt = Math.max(0, now - prevTickAt);
+        this.nbDistractStart += dt;
+        this.nbEsc.shift(dt);
+        return acts;
+      }
       this.nbDistractStart = 0;
       this.nbUrged = false;
       this.nbHoldUntil = 0;
@@ -393,7 +440,11 @@ class Day {
   pause(now, reason) {
     this.skipTo(now);
     this.supervising = false;
-    this.log.push({ t: now, type: 'pause', reason: String(reason || '') });
+    this.paused = true;
+    this.pauseStartedAt = now;
+    this.pauseReason = String(reason || '');
+    this.pauseRemindAt = now + (this.cfg.pauseRemindMs || 30 * 60000);
+    this.log.push({ t: now, type: 'pause', reason: this.pauseReason });
   }
 
   reconfigure(cfg) {
@@ -419,6 +470,10 @@ class Day {
     this.endedAt = 0;
     this.endReason = '';
     this.supervising = true;
+    this.paused = false;
+    this.pauseStartedAt = 0;
+    this.pauseReason = '';
+    this.pauseRemindAt = 0;
     this.log.push({ t: now, type: 'resume' });
   }
 
@@ -433,6 +488,11 @@ class Day {
     return {
       supervising: this.supervising,
       dayStart: this.startedAt,
+      paused: this.paused,
+      pauseStartedAt: this.pauseStartedAt,
+      pauseElapsedMs: this.paused ? Math.max(0, t - this.pauseStartedAt) : 0,
+      pauseReason: this.pauseReason,
+      pauseRemindMs: this.cfg.pauseRemindMs || 30 * 60000,
       onBreak,
       breakLeftMs: restKind === 'window' ? restLeftMs : (restKind === 'block' ? creditLeftMs : 0),
       restKind,

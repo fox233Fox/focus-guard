@@ -35,6 +35,19 @@ class Escalation {
     this.lastBlockAt = 0;
   }
 
+  /**
+   * 冻结计时：把内部时间戳整体平移。
+   * 用于「暂时拿不到判定」（切标签页/页面加载时扩展会短暂上报空 url → unknown）：
+   * 这段时间不推进升级阶梯，但也不能把已有的走神段清零 ——
+   * 否则「已走神 N 秒」和阻止倒计时每切一次页就重新从 0 开始。
+   */
+  shift(dt) {
+    if (!this.startAt || !(dt > 0)) return;
+    this.startAt += dt;
+    this.lastRemindAt += dt;
+    if (this.lastBlockAt) this.lastBlockAt += dt;
+  }
+
   get active() {
     return this.startAt > 0;
   }

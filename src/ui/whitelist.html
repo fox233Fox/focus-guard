@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif;
+      background: #111827; color: #f9fafb; padding: 20px; user-select: none;
+      display: flex; flex-direction: column; height: 100vh;
+    }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    .sub { font-size: 12px; color: #9ca3af; line-height: 1.6; margin-bottom: 6px; }
+    .sub code { color: #fbbf24; }
+    .section { font-size: 13px; color: #d1d5db; margin: 16px 0 8px; border-bottom: 1px solid #374151; padding-bottom: 4px; }
+    .section .note { font-size: 11px; color: #6b7280; font-weight: 400; margin-left: 6px; }
+    .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; min-height: 30px; }
+    .tag { padding: 5px 10px; border-radius: 14px; background: #1f2937; border: 1px solid #374151; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
+    .tag button { background: none; border: none; color: #f87171; cursor: pointer; font-size: 14px; padding: 0; }
+    .tag button:hover { color: #ef4444; }
+    .empty { font-size: 12px; color: #6b7280; }
+    .addrow { display: flex; gap: 8px; margin-top: 10px; }
+    input[type=text] { flex: 1; padding: 9px 11px; border-radius: 8px; border: 1px solid #374151; background: #1f2937; color: #f9fafb; font-size: 13px; }
+    input[type=text]:focus { outline: none; border-color: #f59e0b; }
+    .addrow button { padding: 9px 14px; border-radius: 8px; border: none; background: #f59e0b; color: #111; font-weight: 600; cursor: pointer; }
+    .ghost { background: #374151 !important; color: #e5e7eb !important; }
+    .hint { font-size: 11px; color: #6b7280; margin-top: 8px; line-height: 1.6; }
+    .btns { display: flex; gap: 10px; margin-top: auto; padding-top: 20px; }
+    .btns button { flex: 1; padding: 12px; border-radius: 10px; border: none; font-size: 14px; font-weight: 600; cursor: pointer; }
+    #btnSave { background: #16a34a; color: #fff; }
+    #btnSave:hover { background: #15803d; }
+    #btnCancel { background: #374151; color: #e5e7eb; }
+    #msg { font-size: 12px; color: #fbbf24; margin-top: 8px; min-height: 16px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <h1>永久白名单</h1>
+  <div class="sub">
+    这些站<b>永远</b>算专注。按域名后缀匹配：<code>example.com</code> 也放行其子域，但不会误命中 <code>notexample.com</code>。
+    本块临时放行（摩擦卡上的「这是工作，放行此站」）仍然只对本块有效。
+  </div>
+
+  <div class="section">当前永久白名单<span class="note" id="count"></span></div>
+  <div class="tags" id="wlTags"></div>
+  <div class="addrow">
+    <input type="text" id="wlAdd" placeholder="如 github.com 或 https://xxx.edu.cn（可逗号/空格批量）" />
+    <button id="btnAdd">添加</button>
+  </div>
+  <div class="addrow">
+    <button id="btnCurrent" class="ghost" style="flex:1">把当前标签页加入</button>
+  </div>
+  <div class="hint">保存时，新增站点会走一次降级摩擦（冷却 + 抄写确认）；移除站点直接生效。</div>
+
+  <div id="msg"></div>
+  <div class="btns">
+    <button id="btnCancel">取消</button>
+    <button id="btnSave">保存</button>
+  </div>
+
+  <script>
+    const { ipcRenderer } = require('electron');
+    let sites = [];
+
+    function norm(raw) {
+      let s = String(raw || '').trim().toLowerCase();
+      if (!s) return '';
+      if (s.includes('://')) {
+        try { s = new URL(s).hostname; } catch (e) { return ''; }
+      } else if (s.includes('/')) {
+        s = s.split('/')[0];
+      }
+      s = s.replace(/^\*\./, '').replace(/^\.+/, '').replace(/\.+$/, '');
+      if (!s) return '';
+      if (s === 'localhost') return s;
+      if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(s)) return '';
+      return s;
+    }
+
+    function redraw() {
+      const el = document.getElementById('wlTags');
+      el.innerHTML = '';
+      if (!sites.length) {
+        const e = document.createElement('div');
+        e.className = 'empty';
+        e.textContent = '（空）';
+        el.appendChild(e);
+      }
+      sites.forEach((s) => {
+        const tag = document.createElement('span');
+        tag.className = 'tag';
+        const txt = document.createElement('span');
+        txt.textContent = s;
+        const btn = document.createElement('button');
+        btn.textContent = '×';
+        btn.onclick = () => { sites = sites.filter((x) => x !== s); redraw(); };
+        tag.appendChild(txt); tag.appendChild(btn);
+        el.appendChild(tag);
+      });
+      document.getElementById('count').textContent = sites.length ? `${sites.length} 个` : '';
+    }
+
+    function addText(text) {
+      const parts = String(text || '').split(/[\s,;，；、]+/);
+      let changed = false;
+      for (const p of parts) {
+        const d = norm(p);
+        if (d && !sites.includes(d)) { sites.push(d); changed = true; }
+      }
+      return changed;
+    }
+
+    ipcRenderer.on('wl-data', (e, d) => {
+      sites = (d && Array.isArray(d.sites)) ? d.sites.slice() : [];
+      redraw();
+    });
+    ipcRenderer.on('wl-domain', (e, d) => {
+      const msg = document.getElementById('msg');
+      const domain = d && d.domain;
+      if (!domain) {
+        msg.textContent = '当前标签页没有有效域名（可能是内部页或扩展未连接）';
+        return;
+      }
+      const added = addText(domain);
+      msg.textContent = added ? `已加入：${domain}` : `${domain} 已在白名单里`;
+      redraw();
+    });
+    ipcRenderer.on('wl-saved', (e, d) => {
+      const msg = document.getElementById('msg');
+      if (d && d.pending) {
+        msg.textContent = '这次改动会放宽强度，已打开确认窗：等冷却结束并抄写一句话后才生效。';
+      } else {
+        msg.textContent = '已保存并生效 ✓';
+        if (d && Array.isArray(d.sites)) { sites = d.sites.slice(); redraw(); }
+        setTimeout(() => ipcRenderer.send('wl-close'), 700);
+      }
+    });
+
+    document.getElementById('btnAdd').onclick = () => {
+      const input = document.getElementById('wlAdd');
+      const msg = document.getElementById('msg');
+      const before = sites.length;
+      addText(input.value);
+      if (sites.length === before) {
+        msg.textContent = '没有可添加的有效域名（支持 example.com 或完整 URL）';
+      } else {
+        input.value = '';
+        msg.textContent = '';
+      }
+      redraw();
+    };
+    document.getElementById('wlAdd').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') document.getElementById('btnAdd').click();
+    });
+    document.getElementById('btnCurrent').onclick = () => ipcRenderer.send('wl-current');
+    document.getElementById('btnSave').onclick = () => ipcRenderer.send('wl-save', { sites: sites.slice() });
+    document.getElementById('btnCancel').onclick = () => ipcRenderer.send('wl-close');
+
+    ipcRenderer.send('wl-data-req');
+  </script>
+</body>
+</html>

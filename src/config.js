@@ -10,7 +10,7 @@ const DEFAULTS = {
   // 为什么需要：Object.assign(DEFAULTS, user) 意味着**已保存的旧值永远覆盖新默认值**，
   // 所以改默认值对老用户完全无效（用户实测「走神 30 秒才退出」就是这么来的：
   // 老配置里还留着 v1 的 blockAfterMs=90000 / blockAfterReminds=10）。
-  configVersion: 8,
+  configVersion: 9,
 
   // 主程序本地端口（扩展上报 URL 用）；被占用时程序会自动往后试几个
   port: 17651,
@@ -98,6 +98,8 @@ const DEFAULTS = {
   // V2-22 结束/暂停的摩擦
   endCooldownMs: 3 * 60000,
   configCooldownMs: 60 * 1000,
+  // V8：暂停监督期间每隔这么久提醒一次「已暂停多久，是否回到监管状态」
+  pauseRemindMs: 30 * 60000,
 
   // V2-18 离开检测：PC 空闲多久算「离开」（不算走神，暂停计时）
   idleAwayMs: 5 * 60000,
@@ -157,6 +159,9 @@ const MIGRATIONS = {
 
   // v8：新增「阻止时强制最小化整个浏览器」。新键由浅合并自动补默认值。
   8: () => {},
+
+  // v9：新增「暂停监督提醒间隔」（pauseRemindMs）。新键由浅合并自动补默认值。
+  9: () => {},
 };
 
 /** 相对默认值被用户改过的键（日志排查用） */

@@ -107,10 +107,12 @@
   <div class="row">
     <button id="btnRest">开始休息</button>
     <button id="btnSilence">静默 15 分</button>
+    <button id="btnWhitelist">白名单</button>
     <button id="btnSettings">设置</button>
     <button id="btnHistory">历史</button>
   </div>
   <div class="row">
+    <button id="btnPause">暂停监督</button>
     <button id="btnDayEnd" class="warn">收工（暂停监督）</button>
     <button id="btnTray">最小化到托盘</button>
     <button id="btnQuit" class="warn">退出程序</button>
@@ -119,7 +121,8 @@
   <div class="foot">
     不到最小时长结束需要冷却 + 抄写<br />
     今天达标后，收工 / 退出不再冷却、不用抄写<br />
-    结算一个块 = 开始休息，休息期间完全不提醒
+    结算一个块 = 开始休息，休息期间完全不提醒<br />
+    暂停监督期间完全不判定、不计时，只定期提醒是否回到监管
   </div>
 
   <script>
@@ -175,11 +178,21 @@
         bar.style.display = 'none';
       } else if (!d.supervising) {
         status.className = 'off';
-        value.textContent = d.remotePaused ? '远程已结束（监督暂停）' : '已收工';
-        meta.textContent = d.remotePaused
-          ? '远程会话已结束：监督保持暂停。点「重新开始监督」再开始这一块。'
-          : '监督已关闭，当日数据已保存';
-        btn.textContent = '重新开始监督';
+        if (d.remotePaused) {
+          value.textContent = '远程已结束（监督暂停）';
+          meta.textContent = '远程会话已结束：监督保持暂停。点「重新开始监督」再开始这一块。';
+          btn.textContent = '重新开始监督';
+        } else if (d.paused) {
+          value.textContent = '已暂停 ' + fmt(d.pauseElapsedMs || 0);
+          meta.textContent = '暂停期间不判定、不提醒、不计时 · 每 '
+            + Math.round((d.pauseRemindMs || 1800000) / 60000)
+            + ' 分钟提醒一次 · 恢复后当前块接着计时';
+          btn.textContent = '继续监督';
+        } else {
+          value.textContent = '已收工';
+          meta.textContent = '监督已关闭，当日数据已保存';
+          btn.textContent = '重新开始监督';
+        }
         btn.className = 'start';
         btn.disabled = false;
         intentBox.style.display = 'none';
@@ -259,6 +272,9 @@
       br.textContent = canRest ? ('开始休息 ' + mins(creditLeft) + ' 分') : '开始休息';
       document.getElementById('btnSilence').disabled = !d.supervising || d.silenced;
       document.getElementById('btnDayEnd').disabled = !d.supervising;
+      const bp = document.getElementById('btnPause');
+      bp.disabled = !d.supervising && !d.paused;
+      bp.textContent = d.paused ? '继续监督' : '暂停监督';
       // V5-2：把「现在收工要不要抄写」直接写在按钮上
       document.getElementById('btnDayEnd').textContent =
         d.workDone ? '收工（已达标，免抄写）' : '收工（未达标，需抄写）';
@@ -279,6 +295,11 @@
 
     document.getElementById('btnRest').onclick = () => ipcRenderer.send('main-break');
     document.getElementById('btnSilence').onclick = () => ipcRenderer.send('main-silence');
+    document.getElementById('btnWhitelist').onclick = () => ipcRenderer.send('wl-open');
+    document.getElementById('btnPause').onclick = () => {
+      if (!st) return;
+      ipcRenderer.send(st.supervising ? 'main-pause' : 'main-resume');
+    };
     document.getElementById('btnSettings').onclick = () => ipcRenderer.send('main-settings');
     document.getElementById('btnHistory').onclick = () => ipcRenderer.send('main-history');
     document.getElementById('btnDayEnd').onclick = () => ipcRenderer.send('main-dayend');

@@ -1,6 +1,6 @@
 {
   "name": "focus-guard",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Focus Guard —— 常开专注监督：块 + 休息额度 + 进入摩擦（Electron + Edge MV3 扩展，白名单制）",
   "main": "src/main.js",
   "scripts": {

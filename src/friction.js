@@ -147,6 +147,8 @@ const DIRECTION = [
   // V6：打开「等键鼠活动再开块」/「远程时暂停」= 放松监督，需摩擦确认
   { key: 'autoBlockRequireActivity', label: '等键鼠活动再开块', weaken: 'higher' },
   { key: 'remotePause', label: '远程桌面时暂停', weaken: 'higher' },
+  // V8：暂停提醒间隔调长 = 更少提醒 = 放松
+  { key: 'pauseRemindMs', label: '暂停提醒间隔', weaken: 'higher' },
   // 额度上限调高 = 能囤更多休息 = 放松
   { key: 'creditsCapMs', label: '休息额度上限', weaken: 'higher' },
   { key: 'blockMinMs', label: '块最小时长', weaken: 'lower' },

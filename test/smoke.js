@@ -550,6 +550,57 @@ const BASE = () => `http://127.0.0.1:${D.getPort()}`;
        JSON.stringify(D.getEffCfg().targetSites));
   }
 
+  console.log('\n[V8 暂停监督 / 永久白名单管理]');
+  {
+    // 暂停监督：不判定、不提醒、不计时；恢复后块接着计时
+    send('urge-start-block', { intent: '暂停测试' });
+    const b = D.getDay().current;
+    ok('暂停测试块已开始', !!b);
+    await D.feedJudgment({ state: 'focus', away: false }, Date.now() + 1000);
+    const beforeFocus = b ? b.focusMs : 0;
+    ok('暂停前块有专注时长', beforeFocus > 0, `focus=${beforeFocus}`);
+    send('main-pause');
+    ok('暂停后 supervising=false', D.getDay().supervising === false);
+    ok('暂停后 paused=true', D.getDay().paused === true);
+    const acts = await D.feedJudgment({ state: 'distract', site: 'bilibili.com', away: false }, Date.now() + 5000);
+    ok('暂停期间走神不产生任何动作', acts.length === 0, acts.map((a) => a.type).join(','));
+    ok('暂停期间不计专注', b && b.focusMs === beforeFocus, `focus=${b && b.focusMs}`);
+    send('main-resume');
+    ok('恢复后 supervising=true 且 paused=false', D.getDay().supervising === true && D.getDay().paused === false);
+    ok('恢复后块仍在（未被结算）', D.getDay().current === b);
+
+    // 永久白名单：新增走摩擦，确认后生效；移除直接生效
+    const beforeSites = D.getWhitelist();
+    send('wl-save', { sites: beforeSites.concat(['github.com', 'https://Example.edu.cn/x']) });
+    const f = D.getFriction();
+    ok('新增永久白名单触发降级确认', !!f && f.kind === 'config', JSON.stringify(f && f.kind));
+    ok('确认前白名单未变', !D.getWhitelist().includes('github.com'), JSON.stringify(D.getWhitelist()));
+    ok('变化项列出新增站点', f && f.changes.some((c) => c.key === 'targetSites' && c.weakening),
+       JSON.stringify(f && f.changes));
+    send('confirm-ok', {});
+    ok('确认后永久白名单生效',
+       D.getWhitelist().includes('github.com') && D.getWhitelist().includes('example.edu.cn'),
+       JSON.stringify(D.getWhitelist()));
+    ok('永久白名单进入判定配置', D.getEffCfg().targetSites.includes('github.com'));
+
+    send('wl-save', { sites: ['example.edu.cn'] });
+    ok('移除白名单直接生效（收紧）',
+       D.getWhitelist().length === 1 && D.getWhitelist()[0] === 'example.edu.cn',
+       JSON.stringify(D.getWhitelist()));
+    ok('移除白名单不触发摩擦', D.getFriction() === null);
+
+    // 白名单管理窗：打开 → 握手 → 推送数据 / 取当前标签页域名
+    send('wl-open');
+    const ww = D.getWindows().whitelist;
+    ok('白名单管理窗已创建', !!ww && !ww.isDestroyed());
+    send('wl-data-req');
+    ok('白名单窗收到数据推送', ww && (ww._sent || []).some((x) => x.ch === 'wl-data'));
+    D.setLastTab({ url: 'https://docs.example.com/x', tabId: 11, windowId: 1 });
+    send('wl-current');
+    ok('白名单窗能取到当前标签页域名',
+       ww && (ww._sent || []).some((x) => x.ch === 'wl-domain' && x.p && x.p.domain === 'docs.example.com'));
+  }
+
   console.log(`\n${'='.repeat(46)}`);
   console.log(`冒烟测试：${pass} 通过, ${fail} 失败`);
   console.log('='.repeat(46));

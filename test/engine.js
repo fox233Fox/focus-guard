@@ -1013,6 +1013,114 @@ const { splitCommand, buildTaskCommand, buildTaskXml, hasAutoStartFlag, TASK_TIM
   ok('hasAutoStartFlag 空参数', hasAutoStartFlag(null) === false);
 }
 
+// ---------- V8：暂停监督 / 切换标签页 unknown 不清空走神计时 / 白名单归一化 ----------
+console.log('\n[V8 暂停监督 pause]');
+{
+  const d = new Day(Object.assign({}, dcfg, { pauseRemindMs: 30 * 60000 }));
+  let t = 1000;
+  d.start(t);
+  d.beginBlock(t, '写文档');
+  t = focusFor(d, t, 1);
+  const focusBefore = d.current.focusMs;
+  ok('暂停前块已累计 1 分钟专注', focusBefore === 60000, `focus=${focusBefore}`);
+
+  d.pause(t, '休息');
+  ok('暂停后 supervising=false', d.supervising === false);
+  ok('暂停态 paused=true', d.paused === true);
+  ok('暂停态 getStatus 暴露 paused/elapsed',
+     d.getStatus(t + 5000).paused === true && d.getStatus(t + 5000).pauseElapsedMs === 5000,
+     JSON.stringify(d.getStatus(t + 5000)));
+
+  // 暂停期间一直停在分心站：不弹卡、不提醒、不阻止、不计时
+  const acts = [];
+  for (let i = 0; i < 600; i++) {
+    t += 1000;
+    acts.push(...d.tick(t, { state: 'distract', site: 'bilibili.com' }));
+  }
+  ok('暂停期间不产生任何提醒/阻止/摩擦卡',
+     !acts.some((a) => ['urge', 'remind', 'block'].includes(a.type)),
+     acts.map((a) => a.type).join(','));
+  ok('暂停期间不计专注', d.current.focusMs === focusBefore, `focus=${d.current.focusMs}`);
+
+  // 满 30 分钟提醒一次
+  const reminds = [];
+  for (let i = 0; i < 1800; i++) {
+    t += 1000;
+    reminds.push(...d.tick(t, { state: 'distract', site: 'bilibili.com' }));
+  }
+  const pr = reminds.filter((a) => a.type === 'pauseRemind');
+  ok('暂停满 30 分钟提醒一次', pr.length === 1, `remind=${pr.length}`);
+  ok('提醒带已暂停时长', pr[0] && pr[0].elapsedMs === 30 * 60000, JSON.stringify(pr[0]));
+
+  d.resume(t);
+  ok('恢复后 supervising=true 且 paused=false', d.supervising === true && d.paused === false);
+  ok('恢复后暂停提醒不再触发', d.pauseRemindAt === 0);
+  t += 1000;
+  d.tick(t, { state: 'focus' });
+  ok('恢复后块接着计时（不重置）', d.current.focusMs === focusBefore + 1000,
+     `focus=${d.current.focusMs}`);
+}
+{
+  // 暂停期间每 pauseRemindMs 提醒一次
+  const d = new Day(Object.assign({}, dcfg, { pauseRemindMs: 10 * 60000 }));
+  let t = 1000;
+  d.start(t);
+  d.pause(t, '临时任务');
+  const n = [];
+  for (let i = 0; i < 30 * 60; i++) { t += 1000; n.push(...d.tick(t, { state: 'focus' })); }
+  ok('暂停期间每 pauseRemindMs 提醒一次', n.filter((a) => a.type === 'pauseRemind').length === 3,
+     `remind=${n.filter((a) => a.type === 'pauseRemind').length}`);
+}
+
+console.log('\n[切换标签页 unknown 不清空走神计时]');
+{
+  const b = new Block(Object.assign({}, bcfg, {
+    urgeGraceMs: 500, remindIntervalMs: 4000, blockAfterReminds: 3, blockAfterMs: 8000,
+  }), { now: 0, intent: '写文档' });
+  let t = 0;
+  for (let i = 0; i < 4; i++) { t += 1000; b.tick(t, { state: 'distract', site: 'bilibili.com' }); }
+  ok('走神段已建立', b.distractStart === 1000 && b.urgePrompted === true, `start=${b.distractStart}`);
+  const distractBefore = b.distractMs;
+  const startBefore = b.distractStart;
+  const acts = [];
+  for (let i = 0; i < 3; i++) { t += 1000; acts.push(...b.tick(t, { state: 'unknown', reason: 'noTab' })); }
+  ok('unknown 不产生 returned', !acts.some((a) => a.type === 'returned'), acts.map((a) => a.type).join(','));
+  ok('unknown 不清空走神段', b.distractStart === startBefore + 3000 && b.urgePrompted === true,
+     `start=${b.distractStart} urged=${b.urgePrompted}`);
+  ok('unknown 不计入走神时长', b.distractMs === distractBefore, `distract=${b.distractMs}`);
+  ok('unknown 不触发提醒/阻止', !acts.some((a) => a.type === 'remind' || a.type === 'block'),
+     acts.map((a) => a.type).join(','));
+  t += 1000;
+  b.tick(t, { state: 'distract', site: 'bilibili.com' });
+  ok('回到走神后走神计时连续', b.distractStart === startBefore + 3000 && b.distractMs === distractBefore + 1000,
+     `start=${b.distractStart} distract=${b.distractMs}`);
+}
+{
+  // 无块状态同样不被 unknown 清空
+  const d = new Day(Object.assign({}, dcfg, { urgeGraceMs: 500 }));
+  let t = 1000;
+  d.start(t);
+  for (let i = 0; i < 4; i++) { t += 1000; d.tick(t, { state: 'distract', site: 'bilibili.com' }); }
+  ok('无块走神段已建立', d.nbDistractStart > 0 && d.nbUrged === true);
+  const nbBefore = d.nbDistractStart;
+  for (let i = 0; i < 3; i++) { t += 1000; d.tick(t, { state: 'unknown', reason: 'noTab' }); }
+  ok('无块 unknown 不清空走神段', d.nbDistractStart === nbBefore + 3000, `nb=${d.nbDistractStart}`);
+}
+
+console.log('\n[永久白名单输入归一化]');
+{
+  const { normalizeDomainInput, parseDomainList, normalizeSiteList } = require('../src/whitelist');
+  ok('裸域名归一化', normalizeDomainInput(' GitHub.com ') === 'github.com');
+  ok('完整 URL 取域名', normalizeDomainInput('https://www.Example.EDU.cn/foo?x=1') === 'www.example.edu.cn');
+  ok('带路径的地址取域名', normalizeDomainInput('example.com/a/b') === 'example.com');
+  ok('通配符前缀去掉', normalizeDomainInput('*.example.com') === 'example.com');
+  ok('非法输入返回空', normalizeDomainInput('not a domain') === '');
+  const list = parseDomainList('github.com, https://a.edu.cn/x  github.com\nb.edu.cn');
+  ok('批量粘贴去重', list.length === 3 && list.includes('a.edu.cn') && list.includes('b.edu.cn'), JSON.stringify(list));
+  const norm = normalizeSiteList(['GitHub.com', 'https://GitHub.com/x', '']);
+  ok('保存时归一化去重', norm.length === 1 && norm[0] === 'github.com', JSON.stringify(norm));
+}
+
 // ---------- 结果 ----------
 console.log(`\n${'='.repeat(40)}`);
 console.log(`引擎测试：${pass} 通过, ${fail} 失败`);
